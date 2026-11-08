@@ -438,6 +438,8 @@
     + '#__scan_panel .sellerbar .sb-h-txt b{font-weight:600}'
     + '#__scan_panel .sellerbar .sb-new{flex:none;font-size:11px;font-weight:500;color:#fff;background:var(--orange);border-radius:var(--r-sm);padding:1px 6px}'
     + '#__scan_panel .sellerbar .sb-chev{flex:none;margin-left:auto;padding-left:8px;color:var(--muted);font-size:11px;line-height:1}'
+    + '#__scan_panel .sellerbar .sb-head .sb-btn{margin-left:auto;flex:none}'
+    + '#__scan_panel .sellerbar .sb-head .sb-btn + .sb-chev{margin-left:8px}'
     + '#__scan_panel .sellerbar .sb-body{display:none;padding:0 16px 14px}'
     + '#__scan_panel .sellerbar.open .sb-body{display:block}'
     + '#__scan_panel .sellerbar .sb-qrow{display:flex;align-items:center;gap:8px;margin-bottom:8px}'
@@ -953,6 +955,11 @@
      有新候选（sbseen 里没有的 ID）时才自动展开一次并标「新增 N」——
      这是「折叠会不会让我漏掉新商贩」这个疑虑的答案：不会，有人新冒出来它会自己弹开。 */
   var SB_OPEN_KEY = '__scan_sbopen', SB_SEEN_KEY = '__scan_sbseen';
+  /* 【2026-11-08】「查看/解除屏蔽名单」是列表视图里打开的一个子页面。
+     它开着的时候必须让 60 秒自动刷新停手 —— 否则用户正勾着卖家，
+     整块 #__scan_view 被换成商品卡片，体感就是「点了没反应」。
+     loadHits() 一进来就把这个标志清掉：任何主动重绘列表都算退出管理视图。 */
+  var sbManageOpen = false;
   function sbLSGet(k, d) { try { var v = window.localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } }
   function sbLSSet(k, v) { try { window.localStorage.setItem(k, JSON.stringify(v)); } catch (e) { } }
   function sellerBlockPost(ids, names) {
@@ -962,6 +969,16 @@
     return fetch('/__scan/sellerblock', { method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ block: block }) })
       .then(function (r) { return r.json(); });
+  }
+  /* 【2026-11-08】从名单页切回候选页。两页都在同一个商贩栏里，只是显示谁的问题。 */
+  function sbShowCand() {
+    var bar = document.getElementById('__scan_sellerbar');
+    if (!bar) return;
+    var candPage = bar.querySelector('[data-sbpage="cand"]');
+    var blockedPage = bar.querySelector('[data-sbpage="blocked"]');
+    if (blockedPage) { blockedPage.style.display = 'none'; blockedPage.innerHTML = ''; }
+    if (candPage) candPage.style.display = 'block';
+    sbManageOpen = false;
   }
   function wireSellerBar() {
     var bar = document.getElementById('__scan_sellerbar');
@@ -973,7 +990,9 @@
     wireLookBtns(bar);
     /* 【折叠头】点整行展开/收起，并把状态写进 localStorage —— 刷新后保持你上次的选择。 */
     var sbHead = bar.querySelector('.sb-head[data-toggle="1"]');
-    if (sbHead) sbHead.onclick = function () {
+    if (sbHead) sbHead.onclick = function (e) {
+      /* 头部里现在有「查看/解除屏蔽名单」按钮，点它不该顺带折叠一次 */
+      if (e && e.target && e.target.closest && e.target.closest('[data-notoggle]')) return;
       var open = !bar.classList.contains('open');
       if (open) bar.classList.add('open'); else bar.classList.remove('open');
       sbLSSet(SB_OPEN_KEY, open ? 1 : 0);
@@ -1005,42 +1024,58 @@
     var sbSel = document.getElementById('__scan_sb_sel');
     var sbRefresh = function () {
       var k = 0;
-      bar.querySelectorAll('.sb-list input[type=checkbox]').forEach(function (c) { if (c.checked) k++; });
+      bar.querySelectorAll('[data-sbpage="cand"] .sb-list input[type=checkbox]').forEach(function (c) { if (c.checked) k++; });
       if (sbSel) sbSel.textContent = String(k);
       if (sbGo) sbGo.disabled = (k === 0);
     };
-    bar.querySelectorAll('.sb-list input[type=checkbox]').forEach(function (c) { c.onchange = sbRefresh; });
-    if (btnAll) btnAll.onclick = function () { bar.querySelectorAll('.sb-list input[type=checkbox]').forEach(function (c) { if (sbVisible(c)) c.checked = true; }); sbRefresh(); };
-    if (btnNone) btnNone.onclick = function () { bar.querySelectorAll('.sb-list input[type=checkbox]').forEach(function (c) { if (sbVisible(c)) c.checked = false; }); sbRefresh(); };
+    bar.querySelectorAll('[data-sbpage="cand"] .sb-list input[type=checkbox]').forEach(function (c) { c.onchange = sbRefresh; });
+    if (btnAll) btnAll.onclick = function () { bar.querySelectorAll('[data-sbpage="cand"] .sb-list input[type=checkbox]').forEach(function (c) { if (sbVisible(c)) c.checked = true; }); sbRefresh(); };
+    if (btnNone) btnNone.onclick = function () { bar.querySelectorAll('[data-sbpage="cand"] .sb-list input[type=checkbox]').forEach(function (c) { if (sbVisible(c)) c.checked = false; }); sbRefresh(); };
     sbRefresh();
     if (btnManage) btnManage.onclick = function () {
+      /* 【2026-11-08】名单不再把下面的商品列表整块换掉，而是这一栏自己翻页：
+         「候选页」和「名单页」都住在同一个商贩栏里，点「查看已屏蔽名单」就地切换，
+         商品列表一眼不动。用户原话是「别又加一个窗口」。
+         翻页期间 sbManageOpen=true，60 秒自动刷新先停手，免得正勾着人被冲掉。 */
+      var barEl = document.getElementById('__scan_sellerbar');
+      if (!barEl) return;
+      var candPage = barEl.querySelector('[data-sbpage="cand"]');
+      var blockedPage = barEl.querySelector('[data-sbpage="blocked"]');
+      if (!blockedPage) return;
+      barEl.classList.add('open');
+      sbManageOpen = true;
+      blockedPage.innerHTML = '<div class="sb-s">正在读取已屏蔽名单…</div>';
+      if (candPage) candPage.style.display = 'none';
+      blockedPage.style.display = 'block';
       fetch('/__scan/sellerblock?t=' + Date.now()).then(function (r) { return r.json(); }).then(function (j) {
         var list = (j && j.blocked) || [];
-        if (!list.length) { toast('当前没有已屏蔽的卖家'); return; }
-        var rows = list.map(function (s) {
-          return '<label class="sb-item"><input type="checkbox" value="' + esc(s.sellerId) + '" data-name="' + esc(s.name || '') + '">'
-            + '<span class="sb-nm">' + esc(s.name || ('卖家 ' + String(s.sellerId).slice(0, 6))) + '</span>'
-            + (((Number(s.deals) || 0) > 0 && s.rate) ? '<span class="sb-rt">' + esc(s.rate) + '</span>' : '')
-            + (((Number(s.deals) || 0) > 0) ? '<span class="sb-dl">' + Number(s.deals) + ' 评价</span>' : '')
+        if (!list.length) {
+          blockedPage.innerHTML = '<div class="sb-s">当前没有已屏蔽的卖家</div>'
+            + '<div class="sb-act"><button class="sb-btn" id="__scan_sb_back">返回候选</button></div>';
+          var bk0 = document.getElementById('__scan_sb_back');
+          if (bk0) bk0.onclick = sbShowCand;
+          return;
+        }
+        var rows = list.map(function (s2) {
+          return '<label class="sb-item" data-sbnm="' + esc(s2.name || '') + '"><input type="checkbox" value="' + esc(s2.sellerId) + '" data-name="' + esc(s2.name || '') + '">'
+            + '<span class="sb-nm">' + esc(s2.name || ('卖家 ' + String(s2.sellerId).slice(0, 6))) + '</span>'
+            + (((Number(s2.deals) || 0) > 0 && s2.rate) ? '<span class="sb-rt">' + esc(s2.rate) + '</span>' : '')
+            + (((Number(s2.deals) || 0) > 0) ? '<span class="sb-dl">' + Number(s2.deals) + ' 评价</span>' : '')
             /* 已经屏蔽错了也能先看一眼再决定放不放出来 */
-            + (s.sellerId ? '<button type="button" class="sb-look" data-look="' + esc(s.sellerId) + '" data-lookname="' + esc(s.name || '') + '">看主页</button>' : '')
+            + (s2.sellerId ? '<button type="button" class="sb-look" data-look="' + esc(s2.sellerId) + '" data-lookname="' + esc(s2.name || '') + '">看主页</button>' : '')
             + '</label>';
         }).join('');
-        var box = document.getElementById('__scan_view');
-        if (!box) return;
-        box.innerHTML = '<div class="sellerbar sbm" style="position:static;box-shadow:none;max-width:none">'
-          + '<div class="sb-h">已屏蔽 ' + list.length + ' 个卖家</div>'
-          + '<div class="sb-s">勾选想放出来的，点下面的按钮解除（解除后当初撤掉的商品会原样回到列表）</div>'
+        blockedPage.innerHTML = '<div class="sb-s">已屏蔽 <b>' + list.length + '</b> 个卖家 —— 勾选想放出来的，点下面的按钮解除（解除后当初撤掉的商品会原样回到列表）</div>'
+          + '<div class="sb-qrow"><input type="text" class="sb-q2" placeholder="按昵称筛选这 ' + list.length + ' 个已屏蔽卖家…"><span class="sb-qcnt2"></span></div>'
           + '<div class="sb-list">' + rows + '</div>'
           + '<div class="sb-act"><button class="sb-btn" id="__scan_sb_un_all">全选</button>'
           + '<button class="sb-btn" id="__scan_sb_un_none">全不选</button>'
           + '<button class="sb-btn sb-ok" id="__scan_sb_un">解除勾选的</button>'
-          + '<button class="sb-btn" id="__scan_sb_back">返回列表</button>'
-          + '<span class="sb-blocked" id="__scan_sb_un_cnt"></span></div></div>';
-        /* 全选 / 全不选（只作用于这一份已屏蔽名单，不影响上面「商贩候选」那栏的勾选）。
-           一次全勾 = 一次放回上百条货（132 个卖家合计 605 条 hidden），
-           所以旁边实时显示「已勾选 N / 总数」，点「解除勾选的」之前能看清到底要放多少。 */
-        var unBoxes = function () { return box.querySelectorAll('.sb-list input[type=checkbox]'); };
+          + '<button class="sb-btn" id="__scan_sb_back">返回候选</button>'
+          + '<span class="sb-blocked" id="__scan_sb_un_cnt"></span></div>';
+        /* 全选 / 全不选只作用于名单页；旁边实时显示「已勾选 N / 总数」，
+           一次全勾 = 一次放回上百条货，点「解除勾选的」之前能看清到底要放多少。 */
+        var unBoxes = function () { return blockedPage.querySelectorAll('.sb-list input[type=checkbox]'); };
         var unCnt = document.getElementById('__scan_sb_un_cnt');
         var unRefresh = function () {
           var n = 0;
@@ -1049,16 +1084,28 @@
         };
         unBoxes().forEach(function (c) { c.onchange = unRefresh; });
         unRefresh();
+        /* 名单页也支持按昵称筛 —— 屏蔽久了想找某个人，翻 150 行太累 */
+        var q2 = blockedPage.querySelector('.sb-q2');
+        if (q2) q2.oninput = function () {
+          var q = String(q2.value || '').trim().toLowerCase();
+          var n = 0;
+          blockedPage.querySelectorAll('.sb-list .sb-item').forEach(function (it) {
+            var nm = String(it.getAttribute('data-sbnm') || '').toLowerCase();
+            var hit = !q || nm.indexOf(q) >= 0;
+            if (hit) { it.classList.remove('hide'); n++; } else { it.classList.add('hide'); }
+          });
+          var c2 = blockedPage.querySelector('.sb-qcnt2');
+          if (c2) c2.textContent = q ? ('匹配 ' + n + ' 个') : '';
+        };
         var btnUnAll = document.getElementById('__scan_sb_un_all');
         var btnUnNone = document.getElementById('__scan_sb_un_none');
         if (btnUnAll) btnUnAll.onclick = function () { unBoxes().forEach(function (c) { c.checked = true; }); unRefresh(); };
         if (btnUnNone) btnUnNone.onclick = function () { unBoxes().forEach(function (c) { c.checked = false; }); unRefresh(); };
         document.getElementById('__scan_sb_un').onclick = function () {
           var picked = [];
-          box.querySelectorAll('.sb-list input[type=checkbox]:checked').forEach(function (c) { picked.push(c.value); });
+          blockedPage.querySelectorAll('.sb-list input[type=checkbox]:checked').forEach(function (c) { picked.push(c.value); });
           if (!picked.length) { toast('先勾选要解除的卖家'); return; }
-          /* 勾得多的时候先问一句 —— 全选一键解除等于一次放回几百条货，
-             手滑点错的话列表会被瞬间冲满，恢复起来很烦。5 个以内不问，直接解。 */
+          /* 勾得多先问一句 —— 全选一键解除等于一次放回几百条货，手滑点错列表会被瞬间冲满 */
           if (picked.length > 5 && !confirm('要解除 ' + picked.length + ' 个卖家的屏蔽？\n\n'
               + '当初被撤掉的商品会原样回到列表，商品多的话列表会一下子变很长。\n'
               + '如果只是想找回几个疑似误伤的，建议先「全不选」，再逐个勾。')) return;
@@ -1076,15 +1123,20 @@
               } else { toast('解除失败'); }
               loadHits();
             })
-            .catch(function (e) {
+            .catch(function (e2) {
               if (btnUn) { btnUn.disabled = false; btnUn.textContent = '解除勾选的'; }
-              toast('解除失败：' + e.message);
+              toast('解除失败：' + e2.message);
             });
         };
-        document.getElementById('__scan_sb_back').onclick = function () { loadHits(); };
-        /* 已屏蔽名单里也有「看主页」—— 屏蔽错了要先看一眼才好决定放不放 */
-        wireLookBtns(box);
-      }).catch(function (e) { toast('读取名单失败：' + e.message); });
+        document.getElementById('__scan_sb_back').onclick = sbShowCand;
+        /* 名单里也有「看主页」—— 屏蔽错了要先看一眼才好决定放不放 */
+        wireLookBtns(blockedPage);
+      }).catch(function (e2) {
+        blockedPage.innerHTML = '<div class="sb-s">读取名单失败：' + esc(String((e2 && e2.message) || e2)) + '</div>'
+          + '<div class="sb-act"><button class="sb-btn" id="__scan_sb_back">返回候选</button></div>';
+        var bk1 = document.getElementById('__scan_sb_back');
+        if (bk1) bk1.onclick = sbShowCand;
+      });
     };
     if (btnGo) btnGo.onclick = function () {
       var picked = [], names = [];
@@ -1303,6 +1355,7 @@
   }
 
   function loadHits() {
+    sbManageOpen = false;   /* 主动重绘列表 = 退出「解除屏蔽名单」子页面 */
     var v = document.getElementById('__scan_view'); if (!v) return;
     v.innerHTML = '<div style="color:#8e8e93;font-size:13px;padding:20px 0">加载中...</div>';
     fetch('/__scan/hits.json?t=' + Date.now()).then(function (r) { return r.json(); }).then(function (d) {
@@ -1495,9 +1548,14 @@
           + '<span class="sb-h-txt"><b>' + sbNew.length + '</b> 个疑似商贩 · <b>' + totalCnt + '</b> 条商品'
           + (fx.sellerBlocked ? ' · 历史已屏蔽 <b>' + fx.sellerBlocked + '</b> 个' : '') + '</span>'
           + (sbFreshN > 0 ? '<span class="sb-new">新增 ' + sbFreshN + '</span>' : '')
+          /* 【2026-11-08】这个按钮原来在 .sb-body 里，栏一收起（display:none）就点不到。
+             挪到头部常显：展开能点，收起也能点。data-notoggle 让头部那套「点整行折叠」
+             的逻辑放它一马，否则点它等于又切一次折叠状态。 */
+          + (fx.sellerBlocked ? '<button class="sb-btn" data-notoggle="1" id="__scan_sb_manage">查看/解除屏蔽名单（' + fx.sellerBlocked + '）</button>' : '')
           + '<span class="sb-chev">' + (sbOpen ? '▴' : '▾') + '</span>'
           + '</div>'
           + '<div class="sb-body">'
+          + '<div class="sb-page" data-sbpage="cand">'
           + '<div class="sb-s">' + critTxt + ' —— 多半是商贩。勾选后整只屏蔽，以后他的商品不会再进来；已屏蔽的可以在这里放出来'
           + (fx.shopProbed ? ' · 已收录 ' + fx.shopProbed + ' 个卖家主页' : '') + '</div>'
           + (sbNew.length > 8 ? '<div class="sb-qrow"><input type="text" class="sb-q" placeholder="按昵称筛选这 ' + sbNew.length + ' 个候选…"><span class="sb-qcnt"></span></div>' : '')
@@ -1523,21 +1581,27 @@
           + '<button class="sb-btn" id="__scan_sb_all">全选</button>'
           + '<button class="sb-btn" id="__scan_sb_none">全不选</button>'
           + '<button class="sb-btn sb-ok" id="__scan_sb_go">屏蔽勾选的卖家（已选 <span id="__scan_sb_sel">0</span> / 候选 ' + sbNew.length + '）</button>'
-          + (fx.sellerBlocked ? '<button class="sb-btn" id="__scan_sb_manage">查看/解除屏蔽名单（' + fx.sellerBlocked + '）</button>' : '')
-          + '</div></div></div>';
+          + '</div>'
+          + '</div>'
+          + '<div class="sb-page" data-sbpage="blocked" style="display:none"></div>'
+          + '</div></div>';
       } else if (fx.sellerBlocked) {
         sub += '<div class="sellerbar sbm" id="__scan_sellerbar">'
           + '<div class="sb-head flat">'
           + '<span class="sb-h-ico">🛒</span>'
           + '<span class="sb-h-txt">已屏蔽 <b>' + fx.sellerBlocked + '</b> 个卖家 · 目前没有新的疑似商贩</span>'
-          + '<button class="sb-btn" id="__scan_sb_manage" style="margin-left:auto">查看/解除屏蔽名单</button>'
+          + '<button class="sb-btn" data-notoggle="1" id="__scan_sb_manage" style="margin-left:auto">查看/解除屏蔽名单</button>'
+          + '</div>'
+          + '<div class="sb-body">'
+          + '<div class="sb-page" data-sbpage="cand" style="display:none"></div>'
+          + '<div class="sb-page" data-sbpage="blocked" style="display:none"></div>'
           + '</div></div>';
       }
       document.getElementById('__scan_sub').innerHTML = sub;
       wireSellerBar();
       if (!window.__scan_sub_tm) window.__scan_sub_tm = setInterval(function () {
         if (!document.getElementById(PANEL_ID)) { clearInterval(window.__scan_sub_tm); window.__scan_sub_tm = null; return; }
-        if (tab === 'list' && document.getElementById(PANEL_ID).style.display !== 'none') loadHits();
+        if (tab === 'list' && !sbManageOpen && document.getElementById(PANEL_ID).style.display !== 'none') loadHits();
       }, 60000);
       if (!items.length && holdOn) {
         v.innerHTML = '<div class="fr" style="text-align:center;color:#8e8e93;padding:40px">'
