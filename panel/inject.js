@@ -996,8 +996,23 @@
       if (cnt) cnt.textContent = q ? ('匹配 ' + n + ' 个') : '';
     };
     var sbVisible = function (c) { var it = c.closest('.sb-item'); return !it || !it.classList.contains('hide'); };
-    if (btnAll) btnAll.onclick = function () { bar.querySelectorAll('.sb-list input[type=checkbox]').forEach(function (c) { if (sbVisible(c)) c.checked = true; }); };
-    if (btnNone) btnNone.onclick = function () { bar.querySelectorAll('.sb-list input[type=checkbox]').forEach(function (c) { if (sbVisible(c)) c.checked = false; }); };
+    /* 【勾选实时计数 2026-11-08】按钮上那个数字以前写死成候选总数（sbNew.length），
+       勾 2 个人也显示 17，看着像"不同步"。改成「已选 K / 候选 N」，K 随勾选实时刷新；
+       K=0 时按钮置灰，省得点了才弹「先勾选要屏蔽的卖家」。
+       注意：全选/全不选只作用于"看得见的行"（按昵称筛选后），但计数按全部已勾统计 ——
+       因为点屏蔽时提交的也是全部已勾的，数字必须等于真正会被屏蔽的个数。 */
+    var sbGo = document.getElementById('__scan_sb_go');
+    var sbSel = document.getElementById('__scan_sb_sel');
+    var sbRefresh = function () {
+      var k = 0;
+      bar.querySelectorAll('.sb-list input[type=checkbox]').forEach(function (c) { if (c.checked) k++; });
+      if (sbSel) sbSel.textContent = String(k);
+      if (sbGo) sbGo.disabled = (k === 0);
+    };
+    bar.querySelectorAll('.sb-list input[type=checkbox]').forEach(function (c) { c.onchange = sbRefresh; });
+    if (btnAll) btnAll.onclick = function () { bar.querySelectorAll('.sb-list input[type=checkbox]').forEach(function (c) { if (sbVisible(c)) c.checked = true; }); sbRefresh(); };
+    if (btnNone) btnNone.onclick = function () { bar.querySelectorAll('.sb-list input[type=checkbox]').forEach(function (c) { if (sbVisible(c)) c.checked = false; }); sbRefresh(); };
+    sbRefresh();
     if (btnManage) btnManage.onclick = function () {
       fetch('/__scan/sellerblock?t=' + Date.now()).then(function (r) { return r.json(); }).then(function (j) {
         var list = (j && j.blocked) || [];
@@ -1478,7 +1493,7 @@
           + '<div class="sb-head" data-toggle="1" title="点一下' + (sbOpen ? '收起' : '展开') + '疑似商贩清单">'
           + '<span class="sb-h-ico">🛒</span>'
           + '<span class="sb-h-txt"><b>' + sbNew.length + '</b> 个疑似商贩 · <b>' + totalCnt + '</b> 条商品'
-          + (fx.sellerBlocked ? ' · 已屏蔽 <b>' + fx.sellerBlocked + '</b> 个' : '') + '</span>'
+          + (fx.sellerBlocked ? ' · 历史已屏蔽 <b>' + fx.sellerBlocked + '</b> 个' : '') + '</span>'
           + (sbFreshN > 0 ? '<span class="sb-new">新增 ' + sbFreshN + '</span>' : '')
           + '<span class="sb-chev">' + (sbOpen ? '▴' : '▾') + '</span>'
           + '</div>'
@@ -1507,9 +1522,8 @@
           + '<div class="sb-act">'
           + '<button class="sb-btn" id="__scan_sb_all">全选</button>'
           + '<button class="sb-btn" id="__scan_sb_none">全不选</button>'
-          + '<button class="sb-btn sb-ok" id="__scan_sb_go">屏蔽勾选的卖家（' + sbNew.length + '）</button>'
+          + '<button class="sb-btn sb-ok" id="__scan_sb_go">屏蔽勾选的卖家（已选 <span id="__scan_sb_sel">0</span> / 候选 ' + sbNew.length + '）</button>'
           + (fx.sellerBlocked ? '<button class="sb-btn" id="__scan_sb_manage">查看/解除屏蔽名单（' + fx.sellerBlocked + '）</button>' : '')
-          + (fx.sellerBlocked ? '<span class="sb-blocked">已屏蔽 ' + fx.sellerBlocked + ' 个卖家</span>' : '')
           + '</div></div></div>';
       } else if (fx.sellerBlocked) {
         sub += '<div class="sellerbar sbm" id="__scan_sellerbar">'
