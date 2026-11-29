@@ -150,6 +150,23 @@ function Get-GuardPids {
         try { Remove-Item -LiteralPath $pidf -Force -ErrorAction SilentlyContinue } catch { }
         return @()
     }
+    # 【2026-11-29 防 PID 复用误杀】验证该 PID 确实是正在运行 guard.cjs 的 node 进程，
+    # 避免守护异常退出后系统把同一个 PID 分给别的软件，点「停止/退出」把无辜软件杀掉。
+    $isGuard = $false
+    if ($p.ProcessName -ieq 'node') {
+        try {
+            $w = Get-CimInstance Win32_Process -Filter "ProcessId=$n" -ErrorAction SilentlyContinue
+            if ($w -and $w.CommandLine -and $w.CommandLine.IndexOf('guard.cjs', [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                $isGuard = $true
+            }
+        } catch {
+            $isGuard = $true
+        }
+    }
+    if (-not $isGuard) {
+        try { Remove-Item -LiteralPath $pidf -Force -ErrorAction SilentlyContinue } catch { }
+        return @()
+    }
     return @($n)
 }
 

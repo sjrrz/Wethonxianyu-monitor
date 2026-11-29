@@ -31,7 +31,7 @@
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 
 const ROOT = __dirname;
 const DATA = path.join(ROOT, 'data');
@@ -104,7 +104,15 @@ function readJSON(f, d) {
 function writeJSON(f, v) {
   try {
     fs.mkdirSync(DATA, { recursive: true });
-    fs.writeFileSync(f, JSON.stringify(v));
+    const text = JSON.stringify(v);
+    const tmp = f + '.tmp.' + process.pid + '.' + Date.now();
+    try {
+      fs.writeFileSync(tmp, text);
+      fs.renameSync(tmp, f);
+    } catch (e2) {
+      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (_) {}
+      fs.writeFileSync(f, text);
+    }
     return true;
   } catch (e) { return false; }
 }
@@ -264,6 +272,25 @@ process.on('SIGINT', () => { log('守护已停止（monitor 不受影响，仍�
 process.on('SIGTERM', () => { clearPid(); process.exit(0); });
 process.on('exit', () => { clearPid(); });
 
+/* 【2026-11-29 单实例检查】防止同一目录被同时拉起两个 guard.cjs 互相覆盖 pid 文件、互相打架。 */
+function existingGuardPid() {
+  try {
+    if (!fs.existsSync(PIDF)) return 0;
+    const oldPid = Number(fs.readFileSync(PIDF, 'utf8').trim());
+    if (!Number.isInteger(oldPid) || oldPid <= 0 || oldPid === process.pid) return 0;
+    try { process.kill(oldPid, 0); } catch (e) { return 0; }
+    /* 核对确实是正在跑 guard.cjs 的 node 进程（防 PID 复用误判） */
+    try {
+      const out = execFileSync('powershell', [
+        '-NoProfile', '-WindowStyle', 'Hidden', '-Command',
+        `$w=Get-CimInstance Win32_Process -Filter "ProcessId=${oldPid}" -ErrorAction SilentlyContinue; if($w -and $w.Name -ieq 'node.exe' -and $w.CommandLine -like '*guard.cjs*'){'YES'}`
+      ], { windowsHide: true, encoding: 'utf8', timeout: 4000 });
+      return /YES/.test(out) ? oldPid : 0;
+    } catch (e) {
+      return 0;
+    }
+  } catch (e) { return 0; }
+}
 /* pid 文件：写在 data\guard.pid，退出时删掉。
    托盘靠它判断「本目录的守护在不在跑」以及「要停哪个进程」。 */
 function writePid() {
@@ -278,6 +305,11 @@ function clearPid() {
 }
 
 (async function main() {
+  const dupPid = existingGuardPid();
+  if (dupPid) {
+    log(`本目录已有守护在运行（PID ${dupPid}），本实例（PID ${process.pid}）自动退出，避免重复守护`);
+    process.exit(0);
+  }
   writePid();
   log(`=== 监控守护启动 === 端口 ${PORT}，每 ${CHECK_MS / 1000}s 探一次（PID ${process.pid}）`);
   log(`node: ${nodeExe}`);

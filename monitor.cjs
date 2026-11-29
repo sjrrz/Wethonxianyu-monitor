@@ -136,34 +136,59 @@ priceMemory.bindLogger(log);
 /* 单一事实来源：让 notify.cjs 的重复抑制读价格记忆，而不是自己再存一份 */
 notifyLayer.bindPriceMemory(priceMemory);
 
+/* 【2026-11-29 原子写盘】先写同目录 .tmp 再 rename 替换目标文件，防止断电/强杀把 JSON 截断写坏。
+   Windows 下若目标文件偶发被杀毒软件短暂占用导致 renameSync 抛错，删掉临时文件并退回直写兜底。 */
+function atomicWriteFileSync(f,text){
+  const tmp=f+".tmp."+process.pid+"."+Date.now();
+  try{
+    fs.writeFileSync(tmp,text);
+    fs.renameSync(tmp,f);
+  }catch(e){
+    try{ if(fs.existsSync(tmp)) fs.unlinkSync(tmp); }catch(_){}
+    fs.writeFileSync(f,text);
+  }
+}
 /* 读 JSON：必须剥掉 UTF-8 BOM。
    BOM 的坑是实测踩出来的：用 PowerShell（Set-Content -Encoding UTF8 / Out-File / ConvertTo-Json | Set-Content）
    改过 config.json，会写成 ef bb bf 开头。JSON.parse 遇到 U+FEFF 直接抛，
    而这里以前是静默 catch 回默认值 —— 表现是「任务数: 0 | 间隔: 90s」、
    端口莫名变回 59288、筛选条件全丢，日志里一句话都不说，极难查。
-   现在先剥 BOM 再解析，并以 _readJSONRaw 留存原始调用点行为。 */
+   现在先剥 BOM 再解析；主文件损坏时自动尝试从 .bak 兜底恢复。 */
 const readJSON=(f,d)=>{
-  try{
-    let s=fs.readFileSync(f,"utf8");
+  const parseFile=(fp)=>{
+    let s=fs.readFileSync(fp,"utf8");
     if(s.charCodeAt(0)===0xFEFF) s=s.slice(1);
     return JSON.parse(s);
+  };
+  try{
+    return parseFile(f);
   }catch(e){
-    /* 文件存在但解析失败 ≠ 文件不存在，必须喊出来，否则配置被静默丢弃 */
+    /* 文件存在但解析失败 ≠ 文件不存在：先尝试 .bak 兜底，防止整库静默清零 */
     try{
-      if(fs.existsSync(f)&&fs.statSync(f).size>2) log("⚠ 读取失败，已退回默认值: "+path.basename(f)+" —— "+String(e.message).slice(0,110));
+      if(fs.existsSync(f)&&fs.statSync(f).size>2){
+        const bak=f+".bak";
+        if(fs.existsSync(bak)&&fs.statSync(bak).size>2){
+          try{
+            const rec=parseFile(bak);
+            log("⚠ 主文件损坏，已自动从 .bak 恢复: "+path.basename(f)+" —— "+String(e.message).slice(0,90));
+            return rec;
+          }catch(_){}
+        }
+        log("⚠ 读取失败，已退回默认值: "+path.basename(f)+" —— "+String(e.message).slice(0,110));
+      }
     }catch(e2){}
     return d;
   }
 };
-/* 写 JSON：先留一份 .bak 再覆盖。
+/* 写 JSON：先留一份 .bak 再原子覆盖。
    为什么必须留 .bak：hits.json / seen.json / seller-blocklist.json 这些文件
    全是「整体覆盖写」，一旦逻辑判错（条件被误判成"变了"）、接口被误触（/__scan/clear 无确认），
    数据就是永久丢失。以前只 catch 不备份，实测一次误 POST 就把 738 条命中清成 []。
-   现在每次覆盖前先把旧文件复制成 <name>.bak，最坏情况还能手工捞回来。 */
+   现在每次覆盖前先把旧文件复制成 <name>.bak，再用 .tmp + rename 原子替换。 */
 const writeJSON=(f,v)=>{
   try{
     try{ if(fs.existsSync(f)&&fs.statSync(f).size>2) fs.copyFileSync(f,f+".bak"); }catch(e2){}
-    fs.writeFileSync(f,JSON.stringify(v,null,2));
+    atomicWriteFileSync(f,JSON.stringify(v,null,2));
   }catch(e){log("写文件失败",f,e.message)}
 };
 
@@ -584,6 +609,18 @@ function scheduleHitsWrite(){
     try{ writeJSON(HITSF,hits); }catch(e){ log("写记录失败: "+e.message); }
   },300);
 }
+/* 退出前同步刷盘：把防抖中尚未落盘的 hits 与脏的价格记忆/通知状态一次性写完，防最后几秒操作丢失。 */
+function flushPendingWrites(){
+  try{
+    if(hitsWriteTm){ clearTimeout(hitsWriteTm); hitsWriteTm=null; }
+    if(hitsWriteDirty){
+      hitsWriteDirty=false;
+      writeJSON(HITSF,hits);
+    }
+  }catch(e){}
+  try{ priceMemory.save(); }catch(e){}
+  try{ notifyLayer.saveState(); }catch(e){}
+}
 let baselineDone=Object.keys(seen).length>0;
 let lastUpdate=new Date().toISOString();
 /* 新鲜度体检：本轮接口给的最新发布时间、登录态。用来一眼看出是不是被风控降级了
@@ -688,6 +725,25 @@ let bootAt=Date.now();      /* 进程启动时刻，用于算运行时长 */
    这里单独镜像一份模块级变量，主循环每轮同步，体检端点读这个。 */
 let roundNo=0;
 let ctx=null,page=null,stop=false;
+/* 【2026-11-29 浏览器单页排队锁】
+   主扫描(scanOnce)、查卖家主页(sellerProfileProbe)、拉官方筛选项(filtertree)、诊断(diag)、
+   重建会话(hardRebuildSession)共用同一个全局 page。没有排队锁时并发触发会互相打断 goto/route。
+   仅加在互不嵌套的顶层入口上，内部 callSearch/fetchDesc 不再重入加锁，绝不死锁。 */
+let __pageLockChain=Promise.resolve();
+let __pageLockOwner="";
+function withPageLock(label,fn){
+  const prev=__pageLockChain;
+  let release=null;
+  const gate=new Promise(function(r){ release=r; });
+  __pageLockChain=prev.then(function(){ return gate; },function(){ return gate; });
+  return prev.then(function(){
+    __pageLockOwner=String(label||"");
+    return Promise.resolve().then(fn);
+  }).finally(function(){
+    if(__pageLockOwner===String(label||"")) __pageLockOwner="";
+    try{ release(); }catch(e){}
+  });
+}
 
 /* 关键：Chromium 正常关闭时会删掉"会话级 cookie"（_l_g_ / cookie17 / _nk_ / uc1 / munb 等），
    只留下 unb 这类带过期时间的 —— 结果就是网站把我们当游客，只给约 6 小时前的降级数据。
@@ -727,7 +783,7 @@ async function saveCookies(){
       return 0;
     }
     saveCookies._warned=false;
-    fs.writeFileSync(COOKIEF,JSON.stringify(cs,null,1));
+    atomicWriteFileSync(COOKIEF,JSON.stringify(cs,null,1));
     return cs.length;
   }catch(e){ return 0; }
 }
@@ -874,7 +930,7 @@ async function loginSessFinish(){
      只判"有没有 unb"会让用户一点开二维码就立刻显示"扫码成功"（假成功）。 */
   if(!unb||unb===s.baseUnb) return {ok:false,err:"还没扫到"};
   s.finishing=true;
-  try{ fs.writeFileSync(COOKIEF,JSON.stringify(cs,null,1)); }catch(e){}
+  try{ atomicWriteFileSync(COOKIEF,JSON.stringify(cs,null,1)); }catch(e){}
   let injected=0;
   if(ctx){
     try{
@@ -998,7 +1054,10 @@ let pageReloadWanted=false;
 /* 【2026-11-05】关掉取数浏览器上下文并置空，下一轮 ensurePage 会自动重新拉起
    （重新 launchPersistentContext + restoreCookies），baxia 会重新生成 bx-* 与 _m_h5_tk。
    调用时机只在"一轮扫描已经结束"之后，不会打断在飞的请求。 */
-async function hardRebuildSession(reason){
+function hardRebuildSession(reason){
+  return withPageLock("rebuildSession",function(){ return __hardRebuildSessionImpl(reason); });
+}
+async function __hardRebuildSessionImpl(reason){
   sessionRebuilds++;
   log("♻ 连续 "+STALE_ROUNDS_TO_REBUILD+" 轮只拿到旧数据（接口最新 "+(reason||"?")+"）→ 自动重建浏览器会话（第 "+sessionRebuilds+"/"+SESSION_REBUILD_MAX+" 次）");
   log("   → 不动登录、不动筛选，只是让浏览器重新拉一次登录态和风控令牌");
@@ -2141,7 +2200,13 @@ function sellerIntroLooksShop(s){
 }
 let sprofBusy=false, sprofFailRun=0, sprofLastAt=0;
 /* 真正去查。串行 + 固定间隔，绝不能和扫描并发 —— 一个 page 上同时跑两个 evaluate 会互相打断。 */
-async function sellerProfileProbe(sids){
+function sellerProfileProbe(sids){
+  if(!sids||!sids.length) return Promise.resolve({ok:0,fail:0,skipped:true});
+  if(sprofBusy) return Promise.resolve({ok:0,fail:0,skipped:true});
+  if(manualVerify||stop) return Promise.resolve({ok:0,fail:0,skipped:true});
+  return withPageLock("sellerProfile",function(){ return __sellerProfileProbeImpl(sids); });
+}
+async function __sellerProfileProbeImpl(sids){
   if(!sids||!sids.length) return {ok:0,fail:0,skipped:true};
   if(sprofBusy) return {ok:0,fail:0,skipped:true};
   if(manualVerify||stop) return {ok:0,fail:0,skipped:true};
@@ -3070,7 +3135,10 @@ function seedAgeKeep(task,items){
   return {keep:keep,dropped:dropped,h:h};
 }
 
-async function scanOnce(opts){
+function scanOnce(opts){
+  return withPageLock("scanOnce",function(){ return __scanOnceImpl(opts); });
+}
+async function __scanOnceImpl(opts){
   opts=opts||{};
   let freshAll=[];
   /* 重建基线时顺手把"当前在售"收进显示列表（不推送），否则刚清完记录面板会一片空白，
@@ -4173,7 +4241,62 @@ async function checkAlerts(){
 /* injectIntoHtml() 已删除（v2026-10-20 独立化）：
    它当年只干一件事 —— 把 <script src="/__scan/inject.js"> 塞进宿主程序返回的 HTML 里。
    现在根路径直接吐自己的 panel\index.html，页面里已经写好了 script 标签，不再需要注入。 */
-function readBody(req){return new Promise(res=>{const c=[];req.on("data",d=>c.push(d));req.on("end",()=>res(Buffer.concat(c).toString("utf8")));});}
+/* 【2026-11-29 读请求体加安全上限】最多读 4MB，防异常大包撑爆内存或断连导致 Promise 永不结束。 */
+function readBody(req,maxBytes){
+  const cap=Number(maxBytes)||4*1024*1024;
+  return new Promise(function(resolve,reject){
+    const c=[]; let total=0, done=false;
+    const fin=function(err,val){ if(done) return; done=true; if(err) reject(err); else resolve(val); };
+    req.on("data",function(d){
+      if(done) return;
+      total+=d.length;
+      if(total>cap){
+        fin(new Error("请求体过大"));
+        try{ req.destroy(); }catch(e){}
+        return;
+      }
+      c.push(d);
+    });
+    req.on("end",function(){ fin(null,Buffer.concat(c).toString("utf8")); });
+    req.on("error",function(e){ fin(e); });
+  });
+}
+/* 【2026-11-29 本地接口防跨站/DNS重绑定】
+   只允许本机 Host（127.0.0.1 / localhost / [::1]），拦截外部网页带非本地 Origin 或
+   Sec-Fetch-Site: cross-site 发往 /__scan/* 的请求。托盘/PowerShell/本机浏览器面板完全无感放行。 */
+function localReqAllowed(req,port){
+  const u=req.url||"/";
+  const host=String((req.headers&&req.headers.host)||"").trim().toLowerCase();
+  if(host){
+    let hn=host;
+    if(hn.startsWith("[")){
+      const i=hn.indexOf("]");
+      hn=(i>=0)?hn.slice(0,i+1):hn;
+    }else{
+      hn=hn.split(":")[0];
+    }
+    if(hn!=="127.0.0.1"&&hn!=="localhost"&&hn!=="[::1]") return "非法 Host 来源";
+  }
+  const origin=String((req.headers&&req.headers.origin)||"").trim().toLowerCase();
+  if(origin){
+    const okOrigins=[
+      "http://127.0.0.1:"+port,
+      "http://localhost:"+port,
+      "http://[::1]:"+port
+    ];
+    if(Number(port)===80) okOrigins.push("http://127.0.0.1","http://localhost","http://[::1]");
+    if(okOrigins.indexOf(origin)<0) return "拒绝跨站 Origin 请求";
+  }
+  const sfs=String((req.headers&&req.headers["sec-fetch-site"])||"").trim().toLowerCase();
+  if(sfs==="cross-site"&&(u.startsWith("/__scan/")||req.method!=="GET")) return "拒绝跨站访问本地监控接口";
+  return "";
+}
+function requirePost(req,res){
+  if(req.method==="POST") return true;
+  res.writeHead(405,{"content-type":"application/json; charset=utf-8","cache-control":"no-store","allow":"POST"});
+  res.end(JSON.stringify({ok:false,error:"method not allowed; use POST"}));
+  return false;
+}
 
 /* 【修 BUG-Q：端口冲突时误杀自己的浏览器】
    启动序列原来是 `startProxy(); await ensurePage();` —— listen 是异步的，
@@ -4191,6 +4314,11 @@ function startProxy(){
   return new Promise(function(resolvePort){
     const srv=http.createServer(async(req,res)=>{
     const u=req.url||"/";
+    const __deny=localReqAllowed(req,port);
+    if(__deny){
+      res.writeHead(403,{"content-type":"application/json; charset=utf-8","cache-control":"no-store"});
+      return res.end(JSON.stringify({ok:false,error:__deny}));
+    }
     if(u.startsWith("/__scan/inject.js")){
       let b="/*missing*/"; try{b=fs.readFileSync(INJECT,"utf8")}catch(e){}
       res.writeHead(200,{"content-type":"application/javascript; charset=utf-8","cache-control":"no-store"}); return res.end(b);
@@ -4249,7 +4377,7 @@ function startProxy(){
         if(holdOnce){
           log("[筛选项] 待命期一次性拉取（关键词："+kw+"）—— 只发 1 个请求，不进扫描循环");
         }
-        await callSearch(task,1);
+        await withPageLock("filtertree",function(){ return callSearch(task,1); });
         const groups=filterTreeCache[key]||[];
         res.writeHead(200,{"content-type":"application/json; charset=utf-8","cache-control":"no-store"});
         return res.end(JSON.stringify({ok:true,keyword:kw,groups:groups,fromCache:false,holdOnce:holdOnce}));
@@ -4758,6 +4886,7 @@ function startProxy(){
       }));
     }
     if(u.startsWith("/__scan/read")){
+      if(!requirePost(req,res)) return;
       try{
         const body=await readBody(req);
         const req2=body?JSON.parse(body):{};
@@ -4777,6 +4906,7 @@ function startProxy(){
       }
     }
     if(u.startsWith("/__scan/unread")){
+      if(!requirePost(req,res)) return;
       /* 误点「标记看过」后恢复：把 read 标记清掉（readAt 一并清），商品会回到"没看过的"列表 */
       try{
         const body=await readBody(req);
@@ -4797,6 +4927,7 @@ function startProxy(){
       }
     }
     if(u.startsWith("/__scan/hide")){
+      if(!requirePost(req,res)) return;
       /* 「点开→置灰」与「标记看过→消失」是两个动作，不能共用 read 一个布尔。
          hidden 独立于 read：read=true 只是置灰沉底（点开链接自动标），
          hidden=true 才从列表里真正消失（用户手动点「标记看过/移除」）。 */
@@ -4817,6 +4948,7 @@ function startProxy(){
       }
     }
     if(u.startsWith("/__scan/unhide")){
+      if(!requirePost(req,res)) return;
       /* 撤销「标记看过」：把 hidden 清掉，商品回到列表（read 一并清回未看）。 */
       try{
         const body=await readBody(req);
@@ -4931,6 +5063,7 @@ function startProxy(){
         return res.end(JSON.stringify(out));
       }
       if(q==="/__scan/qrclose"){
+        if(!requirePost(req,res)) return;
         loginSessClose();
         log("面板扫码登录：已取消（后台登录页已关闭）");
         res.writeHead(200,{"content-type":"application/json; charset=utf-8","cache-control":"no-store"});
@@ -4938,6 +5071,7 @@ function startProxy(){
       }
     }
     if(u.startsWith("/__scan/relogin")){
+      if(!requirePost(req,res)) return;
       /* 面板上的【立即重新登录】：
          登录必须独占 data\browser-profile，所以顺序只能是
            先退出本监控（释放配置锁） → 再跑 login-manual.cjs → 再重启监控。
@@ -4975,6 +5109,7 @@ function startProxy(){
       return;
     }
     if(u.startsWith("/__scan/resume")){
+      if(!requirePost(req,res)) return;
       /* 解除「启动待命」：点一下立刻开始扫。登录态在启动时已经还原好了，这里不发任何请求。 */
       holdSet(false,"面板/托盘");
       /* 【连点保护】距上一轮开始不足 resumeMinGapSec 秒时不立刻开跑，顺延到 lastRoundAt+间隔。
@@ -4992,6 +5127,7 @@ function startProxy(){
       return res.end(JSON.stringify({ok:true,hold:false,throttleLeft:Math.max(0,(throttle.until||0)-Date.now()),waitSec:__waitSec,at:new Date().toISOString()}));
     }
     if(u.startsWith("/__scan/hold")){
+      if(!requirePost(req,res)) return;
       /* 主动暂停：不退出进程、不关浏览器，只是不再发请求。 */
       holdSet(true,"面板/托盘");
       res.writeHead(200,{"content-type":"application/json; charset=utf-8","cache-control":"no-store"});
@@ -5239,31 +5375,36 @@ function startProxy(){
           return res.end(JSON.stringify({ok:false,hold:true,
             msg:"程序处于待命状态，不会发出搜索请求。点【▶ 开始监控】后再诊断。"}));
         }
-        const wsave=JSON.stringify(wordHits);
         const rows=[];
         const seenFlag={};
         const maxP=Math.max(1,Math.min(10,Number(dq.get("pages")||cfg.incrementalPages)||3));
-        for(let pg=1; pg<=maxP; pg++){
-          if(pg>1) await nap(1200);
-          let list=[];
-          try{ list=await callSearch(task,pg); }
-          catch(e){ rows.push({page:pg,error:String(e.message).slice(0,160)}); continue; }
-          for(const it of list){
-            if(seenFlag[it.itemId]) continue;
-            seenFlag[it.itemId]=1;
-            sellerBlockLogSilent=false;
-            dropStats={};
-            let ok=false;
-            try{ ok=localFilter(task,it); }catch(e){ rows.push({page:pg,itemId:it.itemId,filtErr:String(e.message).slice(0,80)}); continue; }
-            const dl=dropStatsLine();
-            rows.push({page:pg,itemId:it.itemId,publishTime:Number(it.publishTime||0),
-              publishAt:it.publishAt,ageMin:it.ageMinutes,price:it.price,area:it.area,
-              tags:(it.tags||[]).slice(0,3),title:String(it.title||"").slice(0,70),
-              pass:ok,dropReason:ok?"":dl,inSeen:!!seen[it.itemId]});
+        await withPageLock("diag",async function(){
+          const wsave=JSON.stringify(wordHits);
+          try{
+            for(let pg=1; pg<=maxP; pg++){
+              if(pg>1) await nap(1200);
+              let list=[];
+              try{ list=await callSearch(task,pg); }
+              catch(e){ rows.push({page:pg,error:String(e.message).slice(0,160)}); continue; }
+              for(const it of list){
+                if(seenFlag[it.itemId]) continue;
+                seenFlag[it.itemId]=1;
+                sellerBlockLogSilent=false;
+                dropStats={};
+                let ok=false;
+                try{ ok=localFilter(task,it); }catch(e){ rows.push({page:pg,itemId:it.itemId,filtErr:String(e.message).slice(0,80)}); continue; }
+                const dl=dropStatsLine();
+                rows.push({page:pg,itemId:it.itemId,publishTime:Number(it.publishTime||0),
+                  publishAt:it.publishAt,ageMin:it.ageMinutes,price:it.price,area:it.area,
+                  tags:(it.tags||[]).slice(0,3),title:String(it.title||"").slice(0,70),
+                  pass:ok,dropReason:ok?"":dl,inSeen:!!seen[it.itemId]});
+              }
+            }
+          }finally{
+            /* wordHits 还原：localFilter 里的 noteWordHit 会累加计数，诊断不该留痕 */
+            try{ for(const k in wordHits) delete wordHits[k]; Object.assign(wordHits,JSON.parse(wsave)); }catch(e){}
           }
-        }
-        /* wordHits 还原：localFilter 里的 noteWordHit 会累加计数，诊断不该留痕 */
-        try{ for(const k in wordHits) delete wordHits[k]; Object.assign(wordHits,JSON.parse(wsave)); }catch(e){}
+        });
         const good=rows.filter(r=>!r.error&&!r.filtErr);
         good.sort((a,b)=>(b.publishTime||0)-(a.publishTime||0));
         const passed=good.filter(r=>r.pass);
@@ -5651,12 +5792,15 @@ function hasStaleBrowsers(){
   }catch(e){ return false; }
 }
 
-/* 后台异步清理：不等待，不影响退出速度 */
+/* 后台异步清理：不等待，不影响退出速度；只按当前项目目录精确匹配，绝不误杀别的目录/工具的 Chrome */
 function killByProfileAsync(){
   try{
     /* browser-profile 是取数浏览器；login-profile 是面板扫码登录用的那个独立 profile。
        两个都要清，否则退出后会留在后台占内存。 */
-    const ps="Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'chrome*' -and $_.CommandLine -and ($_.CommandLine.Contains('browser-profile') -or $_.CommandLine.Contains('login-profile')) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
+    const escPs=function(s){ return String(s||"").replace(/'/g,"''"); };
+    const p1=escPs(path.join(DATA,"browser-profile"));
+    const p2=escPs(path.join(DATA,"login-profile"));
+    const ps="Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'chrome*' -and $_.CommandLine -and ($_.CommandLine.IndexOf('"+p1+"',[StringComparison]::OrdinalIgnoreCase) -ge 0 -or $_.CommandLine.IndexOf('"+p2+"',[StringComparison]::OrdinalIgnoreCase) -ge 0) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
     const b64=Buffer.from(ps,"utf16le").toString("base64");
     spawnAsync("powershell",["-NoProfile","-WindowStyle","Hidden","-EncodedCommand",b64],
       {detached:true,stdio:"ignore",windowsHide:true}).unref();
@@ -5772,6 +5916,8 @@ async function shutdown(code,reason){
   /* 只在"用户主动停"时才写退出标记；崩溃走的是 process 级异常，根本到不了这里，
      所以 guard.cjs 看不到标记 = 意外死亡 = 该推告警。 */
   try{ if(reason) writeExitMark(reason); }catch(e){}
+  /* 退出前立刻刷盘：把防抖中的 hits.json 和脏的价格记忆落盘，防止最后几秒的操作/数据丢失 */
+  flushPendingWrites();
   loginSessClose();
   try{
     if(ctx){ const _c=ctx; ctx=null; _c.close().catch(function(){}); }

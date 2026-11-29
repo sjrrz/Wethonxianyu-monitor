@@ -65,7 +65,15 @@ function save(force) {
   if (!_dirty && !force) return;
   try {
     fs.mkdirSync(DATA, { recursive: true });
-    fs.writeFileSync(FILE, JSON.stringify(load()));
+    const text = JSON.stringify(load());
+    const tmp = FILE + '.tmp.' + process.pid + '.' + Date.now();
+    try {
+      fs.writeFileSync(tmp, text);
+      fs.renameSync(tmp, FILE);
+    } catch (e2) {
+      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (_) {}
+      fs.writeFileSync(FILE, text);
+    }
     _dirty = false;
   } catch (e) {
     log('价格记忆落盘失败: ' + e.message);

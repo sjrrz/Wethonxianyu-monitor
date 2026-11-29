@@ -470,7 +470,15 @@ function loadState() {
 function saveState() {
   try {
     fs.mkdirSync(DATA, { recursive: true });
-    fs.writeFileSync(STATEF, JSON.stringify(loadState(), null, 0));
+    const text = JSON.stringify(loadState(), null, 0);
+    const tmp = STATEF + '.tmp.' + process.pid + '.' + Date.now();
+    try {
+      fs.writeFileSync(tmp, text);
+      fs.renameSync(tmp, STATEF);
+    } catch (e2) {
+      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (_) {}
+      fs.writeFileSync(STATEF, text);
+    }
   } catch (e) { log('状态落盘失败: ' + e.message); }
 }
 /* 只保留最近 20000 条，防止无限增长 */

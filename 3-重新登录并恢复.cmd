@@ -46,8 +46,8 @@ rem ---- 先尝试优雅停止（调 /__scan/stop，会正常收尾关浏览器�
 powershell -NoProfile -ExecutionPolicy Bypass -Command "try{ Invoke-WebRequest ('http://127.0.0.1:!PORT!/__scan/stop') -Method POST -TimeoutSec 4 -UseBasicParsing | Out-Null; Write-Host '  已发送停止指令' }catch{ Write-Host '  监控本来就没在运行' }"
 timeout /t 5 /nobreak >nul
 
-rem ---- 兜底：还在就强杀 ----
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$p=Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*monitor.cjs*' }; if($p){ Write-Host ('  强制结束残留监控 PID=' + ($p.ProcessId -join ',')); $p | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } } else { Write-Host '  监控已停止' }"
+rem ---- 兜底：还在就强杀（只杀占用本目录端口的 node 监控进程，不误杀其他副本）----
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$killed=@(); try{ $pids=@(Get-NetTCPConnection -LocalPort !PORT! -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique); foreach($id in $pids){ $w=Get-CimInstance Win32_Process -Filter ('ProcessId='+$id) -ErrorAction SilentlyContinue; if($w -and $w.Name -ieq 'node.exe' -and $w.CommandLine -like '*monitor.cjs*'){ Stop-Process -Id $id -Force -ErrorAction SilentlyContinue; $killed+=$id } } }catch{}; if($killed.Count -gt 0){ Write-Host ('  强制结束残留监控 PID=' + ($killed -join ',')) } else { Write-Host '  监控已停止' }"
 timeout /t 2 /nobreak >nul
 
 echo.
