@@ -707,6 +707,7 @@ async function restoreCookies(){
   }catch(e){ log("还原 cookie 失败: "+String(e.message).slice(0,90)); return 0; }
 }
 async function saveCookies(){
+  if(loggedOut) return 0;   /* 退出账号后：别把游客态回写覆盖掉已清空的凭证 */
   try{
     const cs=await ctx.cookies();
     /* 【2026-11-04 防覆盖】这家网站的登录凭证（sgcookie / tfstk）会随浏览器正常关闭一起被删，
@@ -750,6 +751,7 @@ saveCookies._warned=false;
 const LOGINPROF=path.join(DATA,"login-profile");
 let loginSess=null;            /* {ctx,page,at,png,err,baseUnb} */
 let loginOkAt=0, loginOkUnb=null;   /* 最近一次扫码成功（面板据此收横幅） */
+let loggedOut=false;              /* 退出账号后：挡 saveCookies 回写，重新扫码成功才解除 */
 let loginIdleTimer=null;
 
 function loginSessClose(){
@@ -890,7 +892,7 @@ async function loginSessFinish(){
     }catch(e){ log("扫码成功但注入当前浏览器失败: "+String(e.message).slice(0,90)+"（cookie 已存盘，重启后照样生效）"); }
   }
   loginSessClose();
-  loginOkAt=Date.now(); loginOkUnb=unb;
+  loginOkAt=Date.now(); loginOkUnb=unb; loggedOut=false;   /* 重新扫码成功 → 解除退出标记，恢复正常回写 */
   try{ await checkLogin(); }catch(e){}
   try{ await saveCookies(); }catch(e){}
   /* 刚登录完不该还挂在限流冷却里：清掉退避，让下一轮马上跑 */
@@ -4999,6 +5001,42 @@ function startProxy(){
       log("收到面板【停止监控】指令 → 3 秒后退出（已命中记录都已落盘）。");
       setTimeout(function(){ shutdown(0,"stop"); },500); /* 2026-11-05 退出卡顿优化：回执同步发出，500ms 足够，无需等 3 秒 */
       return;
+    }
+    if(u.startsWith("/__scan/logout")){
+      /* 【退出闲鱼账号 2026-11-09】纯本机动作，不走闲鱼服务器、不通知平台。
+         只清这台电脑上的登录凭证，并把监控切到待命 —— 否则下一轮会以游客身份
+         继续发搜索请求，抓到 6 小时前的旧数据、白耗接口。 */
+      if(req.method!=="POST"){
+        res.writeHead(405,{"content-type":"application/json; charset=utf-8","cache-control":"no-store","allow":"POST"});
+        return res.end(JSON.stringify({ok:false,error:"method not allowed; use POST"}));
+      }
+      try{
+        /* 先备份，点错了能把 cookies.json 放回去恢复 */
+        if(fs.existsSync(COOKIEF)&&fs.statSync(COOKIEF).size>2){
+          const __lb=path.join(DATA,"cookies.before-logout-"+Date.now()+".json");
+          try{ fs.copyFileSync(COOKIEF,__lb); }catch(e){}
+        }
+        if(fs.existsSync(COOKIEF)){ try{ fs.unlinkSync(COOKIEF); }catch(e){} }
+        loggedOut=true;
+        loginOkAt=0; loginOkUnb=null;
+        if(ctx){ try{ await ctx.clearCookies(); }catch(e){} }
+        loginSessClose();
+        freshInfo.loginUnb=null;
+        freshInfo.loginStrong=0;
+        freshInfo.loginSessMarks=0;
+        freshInfo.loginLevel="bad";
+        freshInfo.loginWhy="已手动退出账号";
+        freshInfo.loginBad=true;
+        freshInfo.login=null;
+        holdSet(true,"退出账号");
+        nextScanAt=new Date().toISOString();
+        log("已退出闲鱼账号：本机登录凭证已清除，监控进入待命（重新扫码即可恢复）");
+        res.writeHead(200,{"content-type":"application/json; charset=utf-8","cache-control":"no-store"});
+        return res.end(JSON.stringify({ok:true,hold:true,msg:"已退出，监控进入待命"}));
+      }catch(e){
+        res.writeHead(500,{"content-type":"application/json; charset=utf-8","cache-control":"no-store"});
+        return res.end(JSON.stringify({ok:false,error:String(e.message).slice(0,160)}));
+      }
     }
 
     /* ===== 体检 GET /__scan/selfcheck =====

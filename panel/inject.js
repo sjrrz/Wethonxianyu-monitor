@@ -405,6 +405,8 @@
     + '#__scan_panel .lgn-btn:hover{background:#f7f7fa}'
     + '#__scan_panel .lgn-btn.bad{background:var(--red);color:#fff;border-color:var(--red)}'
     + '#__scan_panel .lgn-btn.bad:hover{background:#e0342a}'
+    + '#__scan_panel .lgn-btn.logout{color:var(--red);border-color:rgba(255,59,48,.35)}'
+    + '#__scan_panel .lgn-btn.logout:hover{background:rgba(255,59,48,.08)}'
     + '@keyframes __scan_spin{to{transform:rotate(360deg)}}'
     + '#__scan_panel .sellerbar{background:var(--card);border:1px solid rgba(255,149,0,.32);border-radius:var(--r-lg);padding:0;margin-bottom:12px;overflow:hidden}'
     + '#__scan_panel .sellerbar.sbm{background:var(--card);border-color:var(--line2)}'
@@ -535,6 +537,7 @@
          用户随时能看到"现在是谁登录着、还能撑多久"，也随时能点开扫码换号。 */
       + '<div class="lgn" id="__scan_lgn"><span class="dot"></span><span id="__scan_lgn_txt">登录状态读取中…</span></div>'
       + '<button class="lgn-btn" id="__scan_lgn_btn">登录 / 换号</button>'
+      + '<button class="lgn-btn logout" id="__scan_logout_btn" title="退出闲鱼账号：只清本机登录凭证，监控自动待命">退出账号</button>'
       + '<div style="margin-left:auto;display:flex;gap:8px;align-items:center">'
       + '<div class="moremenu" id="__scan_morewrap">'
       + '<button class="btn" id="__scan_more" title="更多操作">⋯</button>'
@@ -674,6 +677,30 @@
       if (box && box.className.indexOf('on') >= 0) { qrClose(); return; }
       qrShow(true);
       qrLoad(true);          /* 主动换号必须出新码，不能复用上一张 */
+    };
+    /* 【退出闲鱼账号 2026-11-09】纯本机动作，二次确认后 POST /__scan/logout，
+       服务端清凭证 + 自动待命；成功后刷徽标显示「未登录」。 */
+    var btnLogout = el.querySelector('#__scan_logout_btn');
+    if (btnLogout) btnLogout.onclick = function () {
+      var btn = this;
+      if (!confirm('退出闲鱼账号？\n\n· 只清这台电脑上保存的登录凭证（data\\cookies.json）\n· 监控自动进入「待命」，不再发搜索请求\n· 手机闲鱼 / 网页上的登录不受影响\n· 已有命中商品、屏蔽名单、推送配置全部保留\n· 之后点「登录 / 换号」重新扫码即可恢复\n\n确定退出吗？')) return;
+      btn.disabled = true;
+      var old = btn.textContent;
+      btn.textContent = '正在退出…';
+      fetch('/__scan/logout', { method: 'POST' }).then(function (r) { return r.json(); }).then(function (j) {
+        if (j && j.ok) {
+          toast('已退出，监控进入待命');
+          setTimeout(function () { loadHits(); }, 800);
+        } else {
+          btn.disabled = false;
+          btn.textContent = old;
+          toast('退出失败：' + ((j && j.error) || '未知错误'));
+        }
+      }).catch(function (e) {
+        btn.disabled = false;
+        btn.textContent = old;
+        toast('退出失败：' + e.message);
+      });
     };
     var btnQrRefresh = el.querySelector('#__scan_qrrefresh');
     if (btnQrRefresh) btnQrRefresh.onclick = function () { qrLoad(true); };
