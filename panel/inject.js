@@ -688,12 +688,12 @@
       var old = btn.textContent;
       btn.textContent = '正在退出…';
       fetch('/__scan/logout', { method: 'POST' }).then(function (r) { return r.json(); }).then(function (j) {
+        btn.disabled = false;
+        btn.textContent = old;
         if (j && j.ok) {
           toast('已退出，监控进入待命');
           setTimeout(function () { loadHits(); }, 800);
         } else {
-          btn.disabled = false;
-          btn.textContent = old;
           toast('退出失败：' + ((j && j.error) || '未知错误'));
         }
       }).catch(function (e) {
@@ -2499,22 +2499,25 @@
       });
       var saved = null;
       try { saved = localStorage.getItem('__scan_sec'); } catch (e) {}
-      if (saved && root.querySelector('.sectab[data-sec="' + saved + '"]')) {
+      if (saved && /^[a-z0-9_-]+$/i.test(saved) && root.querySelector('.sectab[data-sec="' + saved + '"]')) {
         activate(saved);
       }
     }
-    document.addEventListener('mousedown', function (e) {
-      /* 捕获阶段（第 3 个参数 true）：label 会把 click 转发给里面的 checkbox，
-         而 checkbox 的 change 又要冒泡回 label，用冒泡阶段会在关弹层之前
-         先把这一跳当成"点在组件外"，导致刚勾上就立刻收起。 */
-      var t = e.target;
-      while (t && t !== document.body) {
-        if (t.classList && String(t.className).indexOf && String(t.className).indexOf('msel') >= 0) return;
-        if (t.getAttribute && t.getAttribute('data-msel')) return;
-        t = t.parentNode;
-      }
-      document.querySelectorAll('#__scan_panel .msel.open').forEach(function (o) { o.className = 'msel'; });
-    }, true);
+    if (!window.__scanMselDocBound) {
+      window.__scanMselDocBound = true;
+      document.addEventListener('mousedown', function (e) {
+        /* 捕获阶段（第 3 个参数 true）：label 会把 click 转发给里面的 checkbox，
+           而 checkbox 的 change 又要冒泡回 label，用冒泡阶段会在关弹层之前
+           先把这一跳当成"点在组件外"，导致刚勾上就立刻收起。 */
+        var t = e.target;
+        while (t && t !== document.body) {
+          if (t.classList && String(t.className).indexOf && String(t.className).indexOf('msel') >= 0) return;
+          if (t.getAttribute && t.getAttribute('data-msel')) return;
+          t = t.parentNode;
+        }
+        document.querySelectorAll('#__scan_panel .msel.open').forEach(function (o) { o.className = 'msel'; });
+      }, true);
+    }
 
     /* 热门城市：点一下即设定省+市，并取消同一任务的其它热门城市高亮 */
     v.querySelectorAll('.chip[data-hot]').forEach(function (c) {
@@ -2767,7 +2770,7 @@
       var parts = (d.results || []).filter(function (r) { return r.channel !== 'log'; }).map(function (r) {
         return (r.ok ? '✅ ' : '❌ ') + r.channel + (r.ok ? '' : '（' + (r.errors && r.errors[0] ? r.errors[0] : '失败') + '）');
       });
-      box.innerHTML = parts.join('　');
+      box.textContent = parts.join('　');
       box.style.color = d.ok ? '#34c759' : '#ff3b30';
     };
     if (box) { box.textContent = '测试中...'; box.style.color = '#8e8e93'; }

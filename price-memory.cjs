@@ -216,7 +216,7 @@ function rateScore(item) {
 
 function freshScore(item, freshMaxAgeHours) {
   const age = num(item && item.ageMinutes);
-  const h = num(freshMaxAgeHours);
+  let h = num(freshMaxAgeHours);
   if (age == null) return 0.5;
   if (h == null || h <= 0) h = 24;
   const s = 1 - (age / (h * 60));

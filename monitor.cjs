@@ -1,4 +1,4 @@
-const path=require("path"),fs=require("fs"),http=require("http"),crypto=require("crypto");
+const path=require("path"),fs=require("fs"),http=require("http"),crypto=require("crypto"),{spawn:spawnAsync,execSync}=require("child_process");
 /* 让 fetch 信任 Windows 系统证书库：加速器/企业代理会把根证书装进系统库，
    Node 默认只认自带 Mozilla 根证书，不合并就会报 unable to verify the first certificate，
    推送与公告全部失败。必须在任何 fetch 之前执行。 */
@@ -1115,7 +1115,7 @@ function loginDetailOf(all){
     if(!c) return null;
     const e=Number(c.expires);
     if(!isFinite(e)||e<=0) return null;
-    return Math.max(0,Math.round((e*1000-Date.now())/36000)/10);
+    return Math.max(0,Math.round((e*1000-Date.now())/360000)/10);
   };
   let nick="";
   const tk=pick("tracknick");
@@ -1813,11 +1813,22 @@ function localFilter(task,it){
   {
     const mx=(task.maxPrice!=null?Number(task.maxPrice):null);
     if(mx!=null&&it.price!=null){
-      const mk=String(title).match(/[+＋]\s*(\d{2,5})/);
-      if(mk){
+      /* 【2026-11-29 修】排除手机/数码常见规格写法（如 12+256、16+512G、8G+128、+10000毫安、+120W），
+         只把真正的加价数字（如 黑色256GB +500、官网价+800、+1000可交）算进真实成交价。 */
+      const sTitle=String(title);
+      const reMk=/[+＋]\s*(\d{2,5})/g;
+      const STORAGE_SIZES={32:1,64:1,128:1,256:1,512:1,1024:1,2048:1};
+      let mk;
+      while((mk=reMk.exec(sTitle))!==null){
         const add=Number(mk[1]);
+        if(!(add>0)) continue;
+        const after=sTitle.slice(mk.index+mk[0].length);
+        if(/^\s*(?:gb?|tb?|mb?|mah|w|hz|fps|cm|mm|kg|%|毫安|瓦|赫兹|新|折|天|个月|月|年|英寸|寸|万|像素|帧|克)\b/i.test(after)) continue;
+        if(/^\s*(?:毫安|瓦|赫兹|新|折|天|个月|月|年|英寸|寸|万|像素|帧|克)/.test(after)) continue;
+        const before=sTitle.slice(0,mk.index);
+        if(STORAGE_SIZES[add]&&/(?:^|[^\d])(?:2|3|4|6|8|12|16|18|24|32|64)\s*(?:gb?)?\s*$/i.test(before)) continue;
         const real=Number(it.price)+add;
-        if(add>0&&real>mx){ noteDrop("加价后超预算","¥"+it.price+"+"+add+"="+real+" > "+mx); return false; }
+        if(real>mx){ noteDrop("加价后超预算","¥"+it.price+"+"+add+"="+real+" > "+mx); return false; }
       }
     }
   }
@@ -2667,9 +2678,9 @@ async function notify(list, taskMap){
     const isRenotify=preMark||!!(pm&&!pm.isNew&&pm.prev!=null&&Number(it.price)<Number(pm.prev));
     const score=priceMemory.satisfaction(it, task, {freshMaxAgeHours: cfg.freshMaxAgeHours, dropPct: dropPct});
 
-    /* 降价幅度不够 → 不算重推（对齐 second-eye DROP_PCT_DISPLAY_THRESHOLD 的语义） */
+    /* 降价幅度不够或用户已关闭降价重推 → 不算重推（对齐 second-eye DROP_PCT_DISPLAY_THRESHOLD 的语义） */
     const dropEnough=dropPct>=ncfg.priceDropPct;
-    const ren=isRenotify&&(dropEnough||ncfg.priceDropNotify===false);
+    const ren=isRenotify&&ncfg.priceDropNotify!==false&&dropEnough;
 
     const verdict=notifyLayer.shouldNotify(
       Object.assign({}, it, {__isRenotify:ren}),
@@ -3534,11 +3545,12 @@ async function scanOnce(opts){
           const inGap=catchupFromMs>0&&pt0>0&&pt0>=catchupFromMs;
           const gapOK=inGap&&!hitsIdSet[it.itemId];
           if(!gapOK){
-            /* 降价重推：价格比上次观测到的低，且降幅达到阈值 → 进 fresh 并标 __isRenotify。
+            /* 降价重推：开关启用、价格比上次观测到的低，且降幅达到阈值 → 进 fresh 并标 __isRenotify。
                阈值取 cfg.notify.priceDropPct（默认 0.03 = 3%），对齐 second-eye 的
                DROP_PCT_DISPLAY_THRESHOLD 语义（低于这个幅度属于噪声，不值得打扰）。 */
+            const dropEnabled=!(cfg.notify&&cfg.notify.priceDropNotify===false);
             const dropNeeded=Number((cfg.notify&&cfg.notify.priceDropPct)||0.03);
-            const dropped=!!(pmObs&&!pmObs.isNew&&pmObs.prev!=null
+            const dropped=!!(dropEnabled&&pmObs&&!pmObs.isNew&&pmObs.prev!=null
               &&Number(it.price)<Number(pmObs.prev)&&pmObs.dropPct>=dropNeeded);
             if(dropped&&!(freshCut>0&&pt0>0&&pt0<freshCut)){
               it.__isRenotify=true;
@@ -5629,7 +5641,7 @@ async function pageLooksChallenged(){
 })().catch(e=>{ log("FATAL "+(e&&e.message)); process.exit(1); });
 /* ===== 快速关闭（修复关窗口卡顿） ===== */
 /* ===== 浏览器进程清理（全部非阻塞，避免关闭卡顿） ===== */
-const {spawn:spawnAsync,execSync}=require("child_process");
+/* 注：spawnAsync / execSync 已提前到文件第 1 行声明，避免启动 IIFE 调 cleanStaleOnStart() 时踩 TDZ。 */
 
 /* 快速判断有没有残留（tasklist 约 96ms，没有就秒回） */
 function hasStaleBrowsers(){
