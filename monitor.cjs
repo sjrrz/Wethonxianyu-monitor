@@ -91,34 +91,28 @@ async function napBreakable(ms){
   }
   return stop?"stop":(holdOn?"hold":"");
 }
-const now=()=>new Date().toLocaleString("zh-CN");
-/* 【修「日志只增不删」】monitor.log 以前只 append 永不轮转：
-   实测 3493 行 / 266 KB，按 1500 行/天估一月 6 MB、一年 72 MB。
-   现在每写 400 行检查一次大小，超过 LOG_MAX 就把当前文件改名成
-   monitor.log.1（旧的 .1 覆盖掉），只保留一代 —— 最多占 2 份，不会无限增长。
-   检查用计数器而不是每次 statSync，避免每行一次系统调用。 */
-const LOG_MAX=5*1024*1024;
-let __logN=0;
-function __logRotate(){
-  try{
-    const st=fs.statSync(LOGF);
-    if(st.size<LOG_MAX) return;
-    const bak=LOGF+".1";
-    try{ if(fs.existsSync(bak)) fs.unlinkSync(bak); }catch(e){}
-    fs.renameSync(LOGF,bak);
-  }catch(e){}
-}
-function log(...a){
-  const l="["+now()+"] "+a.join(" ");
-  console.log(l);
-  try{
-    /* 顺序很关键：必须先判断轮转再 append。
-       反过来写的话，轮转时机是「写完这一行之后」，rename 会把刚写的行一起搬进 .1，
-       而 monitor.log 在这一瞬间不存在 —— 正好被别的 statSync 撞上就 ENOENT。 */
-    if(++__logN>=400){ __logN=0; __logRotate(); }
-    fs.appendFileSync(LOGF,l+"\r\n");
-  }catch(e){}
-}
+/* ============================================================================
+ * 日志、原子 JSON 持久化、发布时间解析、列表溢出归档与缓存/垃圾清理
+ * 已纯搬家拆至 src/storage.cjs（逻辑 100% 一致，支持独立单元测试）
+ * ========================================================================== */
+const { createStorage } = require("./src/storage.cjs");
+const {
+  now,
+  log,
+  atomicWriteFileSync,
+  readJSON,
+  writeJSON,
+  pad2n,
+  fmtPublishAt,
+  parsePublishAt,
+  publishMsOf,
+  hitFoundMs,
+  capHits,
+  sweepCodeCache,
+  sweepDataJunk,
+  OVERFLOWF
+} = createStorage({ dataDir: DATA, logFile: LOGF });
+
 /* ============================================================================
  * 推送层 / 价格记忆（从 second-eye 移植，见 notify.cjs、price-memory.cjs）
  * ----------------------------------------------------------------------------
@@ -135,174 +129,6 @@ notifyLayer.bindLogger(log);
 priceMemory.bindLogger(log);
 /* 单一事实来源：让 notify.cjs 的重复抑制读价格记忆，而不是自己再存一份 */
 notifyLayer.bindPriceMemory(priceMemory);
-
-/* 【2026-11-29 原子写盘】先写同目录 .tmp 再 rename 替换目标文件，防止断电/强杀把 JSON 截断写坏。
-   Windows 下若目标文件偶发被杀毒软件短暂占用导致 renameSync 抛错，删掉临时文件并退回直写兜底。 */
-function atomicWriteFileSync(f,text){
-  const tmp=f+".tmp."+process.pid+"."+Date.now();
-  try{
-    fs.writeFileSync(tmp,text);
-    fs.renameSync(tmp,f);
-  }catch(e){
-    try{ if(fs.existsSync(tmp)) fs.unlinkSync(tmp); }catch(_){}
-    fs.writeFileSync(f,text);
-  }
-}
-/* 读 JSON：必须剥掉 UTF-8 BOM。
-   BOM 的坑是实测踩出来的：用 PowerShell（Set-Content -Encoding UTF8 / Out-File / ConvertTo-Json | Set-Content）
-   改过 config.json，会写成 ef bb bf 开头。JSON.parse 遇到 U+FEFF 直接抛，
-   而这里以前是静默 catch 回默认值 —— 表现是「任务数: 0 | 间隔: 90s」、
-   端口莫名变回 59288、筛选条件全丢，日志里一句话都不说，极难查。
-   现在先剥 BOM 再解析；主文件损坏时自动尝试从 .bak 兜底恢复。 */
-const readJSON=(f,d)=>{
-  const parseFile=(fp)=>{
-    let s=fs.readFileSync(fp,"utf8");
-    if(s.charCodeAt(0)===0xFEFF) s=s.slice(1);
-    return JSON.parse(s);
-  };
-  try{
-    return parseFile(f);
-  }catch(e){
-    /* 文件存在但解析失败 ≠ 文件不存在：先尝试 .bak 兜底，防止整库静默清零 */
-    try{
-      if(fs.existsSync(f)&&fs.statSync(f).size>2){
-        const bak=f+".bak";
-        if(fs.existsSync(bak)&&fs.statSync(bak).size>2){
-          try{
-            const rec=parseFile(bak);
-            log("⚠ 主文件损坏，已自动从 .bak 恢复: "+path.basename(f)+" —— "+String(e.message).slice(0,90));
-            return rec;
-          }catch(_){}
-        }
-        log("⚠ 读取失败，已退回默认值: "+path.basename(f)+" —— "+String(e.message).slice(0,110));
-      }
-    }catch(e2){}
-    return d;
-  }
-};
-/* 写 JSON：先留一份 .bak 再原子覆盖。
-   为什么必须留 .bak：hits.json / seen.json / seller-blocklist.json 这些文件
-   全是「整体覆盖写」，一旦逻辑判错（条件被误判成"变了"）、接口被误触（/__scan/clear 无确认），
-   数据就是永久丢失。以前只 catch 不备份，实测一次误 POST 就把 738 条命中清成 []。
-   现在每次覆盖前先把旧文件复制成 <name>.bak，再用 .tmp + rename 原子替换。 */
-const writeJSON=(f,v)=>{
-  try{
-    try{ if(fs.existsSync(f)&&fs.statSync(f).size>2) fs.copyFileSync(f,f+".bak"); }catch(e2){}
-    atomicWriteFileSync(f,JSON.stringify(v,null,2));
-  }catch(e){log("写文件失败",f,e.message)}
-};
-
-/* ===== 发布时间字符串：统一格式 + 容错解析 =====
-   【修「全是前几天的商品」根因 B】旧版 publishAt 用
-     new Date(pt+off).toLocaleString("zh-CN")
-   生成，V8 的中文 locale 在【月/日是个位数时不补零】：
-     2026/10/8 12:35:08    ← 10 月 8 日
-     2026/11/5 17:10:36    ← 11 月 5 日
-   而全项目解析统一用
-     Date.parse(s.replace(/\//g,"-").replace(" ","T"))
-   → Date.parse("2026-10-8T12:35:08") 在 V8 里返回 **NaN**。
-   后果：① 列表按发布时间倒序时这些条目被当成 0 → 沉到最底或排序整体错乱；
-        ② 面板「最近24小时」把它们整条丢掉；
-        ③ 「新」标记永远不显示。
-   两处一起修：生成时补零（fmtPublishAt），解析时手工拆（parsePublishAt），
-   这样即使历史文件里全是没补零的老字符串，也能正确解析。 */
-function pad2n(n){ n=Number(n)||0; return (n<10?"0":"")+n; }
-function fmtPublishAt(ms){
-  const t=Number(ms);
-  if(!isFinite(t)||t<=0) return "";
-  const d=new Date(t);
-  if(!isFinite(d.getTime())) return "";
-  return d.getFullYear()+"/"+pad2n(d.getMonth()+1)+"/"+pad2n(d.getDate())
-    +" "+pad2n(d.getHours())+":"+pad2n(d.getMinutes())+":"+pad2n(d.getSeconds());
-}
-/* 容错解析：支持 2026/10/8 12:35:08 · 2026-10-08T12:35:08 · ISO · 纯时间戳。
-   关键是不依赖 Date.parse 对"月日不补零"的实现差异 —— 手工用 new Date(y,m-1,d,h,mi,s) 重建。 */
-function parsePublishAt(s){
-  if(s==null||s==="") return NaN;
-  if(typeof s==="number") return isFinite(s)?s:NaN;
-  const str=String(s).trim();
-  /* 带 Z 或带 ±HH:MM 时区偏移的（ISO / RFC3339）必须交给 Date.parse：
-     它们表示的是绝对时刻，手工 new Date(y,m,d,...) 只能按本地时区解释，会整体偏 8 小时。
-     实测偏差：foundAt="2026-10-21T12:00:57.276Z" 被手工解析成 04:00:57 本地 → 与真实时刻差 28800000ms。
-     hitFoundMs 吃它做 ?since= 增量和 ETag 的 maxFoundAt，这个偏差会让增量过滤整段错位。 */
-  if(/(?:[Zz]|[+-]\d{2}:?\d{2})$/.test(str)){
-    const tz=Date.parse(str);
-    if(isFinite(tz)) return tz;
-  }
-  const m=/^(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/.exec(str);
-  if(m){
-    const d=new Date(Number(m[1]),Number(m[2])-1,Number(m[3]),
-      Number(m[4]||0),Number(m[5]||0),Number(m[6]||0));
-    const t=d.getTime();
-    if(isFinite(t)&&d.getDate()===Number(m[3])) return t;   /* getDate 回读校验，防 2/30 这类溢出 */
-    /* 月份/日期越界（2/30、13/45）：不接受任何兜底，直接判无效，
-       否则 Date.parse 会把 2026/2/30 静默解释成 3/2。 */
-    if(Number(m[2])>=1&&Number(m[2])<=12&&Number(m[3])>=1&&Number(m[3])<=31) return NaN;
-  }
-  const t=Date.parse(str);
-  return isFinite(t)?t:NaN;
-}
-
-/* 取一条命中的"发布时间毫秒数"，永远返回数字（拿不到返回 0）。
-   优先级：publishTime（接口原始毫秒，最可靠）→ publishTimeAdjusted → publishAt 字符串。
-   旧代码就地写 `h.publishTime||h.publishAt||h.publishTimeAdjusted` 再参与加减/比较，
-   publishAt 是字符串时 `"2026/10/21 17:10:36" - 0` 得到 NaN，排序和"最近 N 天"全失效。 */
-function publishMsOf(h){
-  if(!h) return 0;
-  const a=Number(h.publishTime||0);
-  if(isFinite(a)&&a>0) return a;
-  const b=Number(h.publishTimeAdjusted||0);
-  if(isFinite(b)&&b>0) return b;
-  const c=parsePublishAt(h.publishAt);
-  return isFinite(c)&&c>0?c:0;
-}
-
-/* 命中的入库时间，统一换算成毫秒数。
-   为什么需要这个函数：hits 里的 foundAt 是**ISO 字符串**（"2026-10-21T08:06:25.335Z"），
-   不是时间戳数字。早期版本的 /__scan/hits.json 增量过滤直接写 Number(h.foundAt)，
-   结果恒为 NaN → 过滤结果恒为空、ETag 恒为 h<N>-0 → 新命中进来 ETag 不变 →
-   前端带 If-None-Match 永远拿到 304，**永远看不到新货**。
-   这里同时兼容数字、ISO 字符串、以及老的 "2026/10/21 15:48:51" 格式。 */
-function hitFoundMs(h){
-  if(!h) return 0;
-  const v=h.foundAt;
-  if(typeof v==="number"&&isFinite(v)) return v;
-  const t=parsePublishAt(v);
-  if(isFinite(t)) return t;
-  /* 兜底：没有 foundAt 的老记录用 publishTime / publishAt 顶，至少还能排序与增量。 */
-  const p=Number(h.publishTime||0);
-  if(isFinite(p)&&p>0) return p;
-  const p2=parsePublishAt(h.publishAt);
-  return isFinite(p2)?p2:0;
-}
-
-/* 【修 BUG-S】hits 上限 3000 的两处静默丢弃：
-   ① 新命中优先保留，被挤出的老记录以前直接蒸发（无日志、无备份），用户永远不知道丢了货；
-   ② 建基线 seed 时 add 拼在尾部，slice 恰好把刚加进去的又砍掉，却仍 log「新增 N 条」。
-   现在统一走 capHits：超出部分按 itemId 去重累积到 data/hits-overflow.json，并 log 出差额。 */
-const OVERFLOWF=path.join(DATA,"hits-overflow.json");
-function capHits(list,why){
-  if(!Array.isArray(list)) return [];
-  if(list.length<=3000) return list;
-  const keep=list.slice(0,3000);
-  const spill=list.slice(3000);
-  try{
-    let ov=[];
-    try{ ov=JSON.parse(fs.readFileSync(OVERFLOWF,"utf8")); }catch(e){ ov=[]; }
-    if(!Array.isArray(ov)) ov=[];
-    const have={}; ov.forEach(function(x){ if(x&&x.itemId) have[x.itemId]=1; });
-    const add=[];
-    spill.forEach(function(x){ if(x&&x.itemId&&!have[x.itemId]){ have[x.itemId]=1; add.push(x); } });
-    if(add.length){
-      ov=ov.concat(add);
-      /* 溢出归档同样设上限，防止无限膨胀 */
-      if(ov.length>20000) ov=ov.slice(ov.length-20000);
-      writeJSON(OVERFLOWF,ov);
-    }
-    log("⚠ 命中列表已满（上限 3000）："+(why||"本轮")+" 挤出 "+spill.length+" 条，已归档到 data/hits-overflow.json（累计 "+ov.length+" 条）");
-  }catch(e){ log("⚠ 命中列表已满，挤出 "+spill.length+" 条但归档失败："+e.message); }
-  return keep;
-}
 
 
 /* 取签名 token（_m_h5_tk）必须按【域名】挑，不能 cs.find() 抓第一个。
@@ -5807,96 +5633,7 @@ function killByProfileAsync(){
   }catch(e){}
 }
 
-/* 启动时清理残留（仅当确实有残留才做重操作） */
-/* 【定期清理浏览器缓存】--disk-cache-size=268435456 只管 Default\Cache，
-   管不了 Default\Code Cache（V8 编译缓存，另一套淘汰策略）。
-   实测跑到 333.6 MB + 60.5 MB = 394 MB 不回落，而 Code Cache 纯属可再生的编译产物，
-   删掉只会让下一轮首屏慢一两秒。这里只删 Code Cache 下的文件、不删目录
-   （目录被浏览器持有句柄，删目录会让 Chromium 下次启动报错）。
-   触发时机：启动时一次 + 每 60 轮一次（约 4 小时），且只在超过阈值时才动手。 */
-function sweepCodeCache(why){
-  /* ※ 阈值常量必须写在函数体内，不能提到模块顶层 ——
-     顶层 const 在 IIFE 调用 cleanStaleOnStart()（第 4477 行）时还处于 TDZ：
-     函数声明会被提升、能正常调用，但函数体里一读那个顶层 const 就抛 ReferenceError，
-     再被上层 catch(e){} 静静吞掉。实测：启动那次清理从来没真的跑过，
-     Code Cache 一直涨到 333 MB 都没人删。放函数内即可根治。 */
-  const LIMIT=80*1024*1024;
-  const cc=path.join(DATA,"browser-profile","Default","Code Cache");
-  let total=0, files=[];
-  (function walk(d){
-    let es; try{ es=fs.readdirSync(d); }catch(e){ return; }
-    for(const e of es){
-      const f=path.join(d,e);
-      let s; try{ s=fs.lstatSync(f); }catch(err){ continue; }
-      if(s.isDirectory()){ walk(f); }
-      else { total+=s.size; files.push(f); }
-    }
-  })(cc);
-  if(total<LIMIT) return 0;
-  let n=0, bytes=0;
-  for(const f of files){
-    try{ const s=fs.statSync(f); fs.unlinkSync(f); n++; bytes+=s.size; }catch(e){}
-  }
-  if(n) log("🧹 Code Cache 清理（"+why+"）：删掉 "+n+" 个文件 / "+(bytes/1048576).toFixed(1)+" MB（原 "+(total/1048576).toFixed(1)+" MB）");
-  return n;
-}
-
-/* 【data 目录垃圾清理 2026-10-29】
-   实测 data\ 里有两类只增不减的东西：
-   ① hits.before-clear-<时间戳>.json / hits.before-regionprune-<时间戳>.json ——
-      每次「清空列表」「改条件清库」都 copyFileSync 一份。实测堆了 8 份 / 5.85 MB，
-      其中最新一份 2.1 MB。这 8 份合计 3715 条、去重 3092 个 itemId，
-      只有 95 个还在当前列表里 —— 97% 是早就清掉的旧货，全文件没有任何代码读它们。
-   ② *.bak —— writeJSON 每次写盘前都复制一份，永久留着。
-      这些是「这次写坏了还能退回上一次」的保险，但只对最近一次写有意义；
-      实测堆了 18 个 / 3.00 MB，最老的已经好几天。
-   策略：
-   · 归档快照只留最新 1 份（后悔药），其余删掉；
-   · .bak 只删 7 天以上没动过的，且绝不删 seller-blocklist.json.bak
-     （那份存着 162 个手动拉黑的卖家，而当前 seller-blocklist.json 是空的），
-     也不碰手工命名的 *.bak-<日期> 备份。
-   跑两次：启动时一次（此时没有并发写盘），之后每 60 轮一次。 */
-function sweepDataJunk(why){
-  /* ※※ 关键：本函数在第 4477 行的启动 IIFE 里就会被调用，
-     而上面这三个 const 定义在同一行号之后 —— 那时它们还处于 TDZ（暂时性死区）。
-     JS 的函数声明会被提升、能正常调用，但函数体里一读那些顶层 const 就抛
-     ReferenceError，再被 cleanStaleOnStart 的 catch(e){} 静静吞掉，
-     表现就是「代码明明写了、日志一句没有、文件一个没删」。
-     第一次上线就是这么翻车的。所以函数体内一律先用字面量兜底，绝不在初始化前读外层 const。 */
-  const KEEP=1;
-  const BAK_DAYS=7;
-  const NEVER=["seller-blocklist.json.bak"];
-  let nFiles=0, bytes=0;
-  /* ① 归档快照：按修改时间倒序，留最新 KEEP 份 */
-  try{
-    const arcs=fs.readdirSync(DATA).filter(function(n){ return /^hits\.before-.*\.json$/.test(n); });
-    if(arcs.length>KEEP){
-      const list=arcs.map(function(n){
-        const f=path.join(DATA,n);
-        let t=0, s=0;
-        try{ const st=fs.statSync(f); t=st.mtimeMs; s=st.size; }catch(e){ return null; }
-        return { f:f, n:n, t:t, s:s };
-      }).filter(Boolean).sort(function(a,b){ return b.t-a.t; });
-      for(let i=KEEP;i<list.length;i++){
-        try{ fs.unlinkSync(list[i].f); nFiles++; bytes+=list[i].s; }catch(e){}
-      }
-    }
-  }catch(e){}
-  /* ② 过期 .bak */
-  try{
-    const cut=Date.now()-BAK_DAYS*86400000;
-    for(const n of fs.readdirSync(DATA)){
-      if(!/\.bak$/.test(n)) continue;                        /* 只认严格的 .bak，不碰 .bak-20261028 这类手工备份 */
-      if(NEVER.indexOf(n)>=0) continue;
-      const f=path.join(DATA,n);
-      let st; try{ st=fs.statSync(f); }catch(e){ continue; }
-      if(!st.isFile()||st.mtimeMs>=cut) continue;
-      try{ fs.unlinkSync(f); nFiles++; bytes+=st.size; }catch(e){}
-    }
-  }catch(e){}
-  if(nFiles) log("🧹 data 目录清理（"+why+"）：删掉 "+nFiles+" 个过期文件 / "+(bytes/1048576).toFixed(2)+" MB（归档快照只留最新 "+KEEP+" 份，"+BAK_DAYS+" 天前的 .bak 清掉）");
-  return nFiles;
-}
+/* sweepCodeCache / sweepDataJunk 已纯搬家至 src/storage.cjs（文件顶部已解构引入，无 TDZ 风险） */
 
 function cleanStaleOnStart(){
   try{
