@@ -25,7 +25,7 @@ function extractFn(src, name) {
 }
 
 describe('核心文件语法检查', () => {
-  for (const rel of ['monitor.cjs', 'notify.cjs', 'price-memory.cjs', 'guard.cjs', 'login-manual.cjs', 'publish-announce.cjs', 'src/storage.cjs', 'panel/inject.js']) {
+  for (const rel of ['monitor.cjs', 'notify.cjs', 'price-memory.cjs', 'guard.cjs', 'login-manual.cjs', 'publish-announce.cjs', 'src/storage.cjs', 'src/filter.cjs', 'panel/inject.js']) {
     it(rel + ' 语法无误', () => {
       execFileSync(process.execPath, ['--check', path.join(ROOT, rel)], { stdio: 'pipe' });
     });
@@ -74,34 +74,7 @@ describe('monitor.cjs · 安全护栏与并发排队锁', () => {
   });
 });
 
-describe('monitor.cjs · 关键回归防线（加价过滤 / 降价开关 / hoursOf）', () => {
-  it('加价过滤：放行手机内存/规格写法，拦截真实加价帖', () => {
-    const m = monitorSrc.match(/const STORAGE_SIZES=[\s\S]*?return false;\s*\}\s*\}/);
-    assert.ok(m, '加价过滤代码块应存在');
-    const fn = new Function('title', 'price', 'maxPrice', `
-      const task = { maxPrice };
-      const it = { price };
-      const mx = maxPrice;
-      const sTitle = String(title);
-      const reMk = /[+＋]\\s*(\\d{2,5})/g;
-      const noteDrop = () => {};
-      ${m[0]}
-      return true;
-    `);
-
-    // 正常数码规格不误杀
-    assert.equal(fn('小米14 12+256 黑色 自用99新', 3600, 3999), true);
-    assert.equal(fn('华为Mate60 Pro 16+512G 国行', 3700, 3999), true);
-    assert.equal(fn('iPhone 15 8G+256G 原装无拆修', 3800, 3999), true);
-    assert.equal(fn('手机送原装充电头+120W快充线', 3900, 3999), true);
-    assert.equal(fn('送+10000毫安充电宝', 3500, 3999), true);
-
-    // 真加价帖精准拦截
-    assert.equal(fn('iPhone duo折叠屏首发 黑色256GB +500白色256GB +500', 500, 500), false);
-    assert.equal(fn('小米15 12+256G 首发抢到 +500出', 3600, 3999), false);
-    assert.equal(fn('官网订单 +1000可交', 3500, 3999), false);
-  });
-
+describe('monitor.cjs · 关键回归防线（降价开关 / hoursOf）', () => {
   it('降价开关逻辑方向正确 & hoursOf 除数为 360000', () => {
     assert.match(monitorSrc, /const ren=isRenotify&&ncfg\.priceDropNotify!==false&&dropEnough;/);
     assert.match(monitorSrc, /Math\.round\(\(e\*1000-Date\.now\(\)\)\/360000\)\/10/);

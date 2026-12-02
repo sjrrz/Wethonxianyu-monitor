@@ -260,100 +260,53 @@ const CATALOG={
 const REGIONF=path.join(ROOT,"regions.json");
 const REGIONS=readJSON(REGIONF,[]);
 
-/* ===== 地区反查表（给 localFilter 做本地兜底校验）=====
-   【优化#2】为什么需要这张表：
-   地区筛选从头到尾 100% 依赖服务端 extraFilter（见 callSearch 里的 divisionList），
-   本地一次都没校验过。后果有两个，都实测踩过：
-     ① config 里 province/city 为空时（历史上真有过全国搜索的配置），服务端不按地区收窄，
-        外省货直接涌进来；
-     ② 即使 province/city 正确，闲鱼也会偶尔塞跨省推荐位。
-   实测证据：一次「解除屏蔽」把名单 hidden 里的历史记录回灌，列表里立刻多出 458 条外省货
-   （江苏 180 / 广东 89 / 天津 69 / 四川 30 / 湖北 28 / 辽宁 23 / 陕西 16 …），
-   全部是 area 字段写省级名的外省记录。
-   所以这里按 regions.json 建三张反查表，本地再判一次。
-   关键点：area 字段的粒度不统一 —— 本地货给区县名（"秀峰区"），外省货常直接给省名（"江苏"），
-   所以三种粒度都要能对上；区县名跨市会重名（"和平区"天津有、沈阳也有），因此表里存数组而不是单值。 */
-const REGION_IDX=(function(){
-  const provSet=new Set();
-  const cityMap={};   /* 市名 -> [省, …] */
-  const areaMap={};   /* 区县名 -> [{prov,city}, …] */
-  try{
-    (Array.isArray(REGIONS)?REGIONS:[]).forEach(function(g){
-      (g&&g.list||[]).forEach(function(p){
-        const pn=String((p&&p.p)||"").replace(/\s+/g,"");
-        if(!pn) return;
-        provSet.add(pn);
-        (p.c||[]).forEach(function(x){
-          const cn=String((x&&x.n)||"").replace(/\s+/g,"");
-          if(cn){
-            if(!cityMap[cn]) cityMap[cn]=[];
-            if(cityMap[cn].indexOf(pn)<0) cityMap[cn].push(pn);
-          }
-          (x&&x.a||[]).forEach(function(a){
-            const an=String(a||"").replace(/\s+/g,"");
-            if(!an) return;
-            if(!areaMap[an]) areaMap[an]=[];
-            const hit=areaMap[an].some(function(e){ return e.prov===pn&&e.city===cn; });
-            if(!hit) areaMap[an].push({prov:pn,city:cn});
-          });
-        });
-      });
-    });
-  }catch(e){}
-  return {provSet:provSet,cityMap:cityMap,areaMap:areaMap,
-          ok:!!(provSet.size&&Object.keys(areaMap).length)};
-})();
-
-/* 地区兜底判定：命中任一层级即算本地。返回 true = 保留。
-   粒度规则（target 的省/市/区县会真的下发给服务端，见 callSearch 的 div，
-   所以这里只做"服务端有没有漏"的兜底，不是另起一套筛选）：
-     · 没设省 → 不限，直接放行
-     · area 字段为空 / 反查不到 → 放行（宁可多一条待确认，也不把真货挡在外面），单独计数
-     · 与 target 的省/市/区县同名 → 放行
-     · 报的是市一级：外省城市丢；同省但明确不是目标市也丢（只限省时放行）
-     · 报的是区县一级：指定了区县就只认那一个；没指定就要求落在目标市里
-     · 明确是别的省 → 丢 */
-/* area 里的俗称/别称 → 标准行政区名。只做「让计数不再掉进地区未识别」，
-   没有收录的泛称（浦东、中关村、市辖区…）走 notePass 放行，不会被误挡。 */
-const AREA_ALIAS={
-  "香港岛":"香港","九龙":"香港","九龙区":"香港","新界":"香港","新界区":"香港",
-  "港岛":"香港","澳门半岛":"澳门","氹仔":"澳门","路环":"澳门"
-};
-function regionOk(task,it){
-  let P=String((task&&task.province)||"").replace(/\s+/g,"");
-  const C=String((task&&task.city)||"").replace(/\s+/g,"");
-  const A=String((task&&task.area)||"").replace(/\s+/g,"");
-  let a=String((it&&it.area)||"").replace(/\s+/g,"");
-  if(!P&&!C) return true;                    /* 完全不限地区 */
-  if(!a){ notePass("地区未知"); return true; }
-  a=AREA_ALIAS[a]||a;
-  if((A&&a===A)||(C&&a===C)) return true;
-  if(!REGION_IDX.ok) return P?true:false;    /* regions.json 缺失：有省按放行，只设市无依据才拦 */
-  /* 市名必须先判：省名与省内某市同名的情况真的存在（吉林省 / 吉林市），
-     原来的 a===P 提前短路会把「吉林/长春」下 area=吉林 的货当成本地放进来。 */
-  const cps=REGION_IDX.cityMap[a];
-  if(cps&&cps.length){
-    if(P&&cps.indexOf(P)<0) return false;    /* 外省的城市 */
-    if(C) return false;                      /* 同省但明确不是目标市（a===C 上面已放行） */
-    return true;                             /* 只限省：本省的市都放行 */
-  }
-  if(P&&a===P) return true;                  /* 报的是省一级：只限省时放行，限到市就无从判断，也放行 */
-  const acs=REGION_IDX.areaMap[a];
-  if(acs&&acs.length){
-    /* 走到这里说明 a 是区县名且不等于指定的区县。指定了区县就只认那一个 ——
-       否则「广西/桂林/秀峰区」会把象山区的货全放进来，等于区县筛选没生效。 */
-    if(A) return false;
-    for(let i=0;i<acs.length;i++){
-      const e=acs[i];
-      if(P&&e.prov!==P) continue;
-      if(!C||e.city===C) return true;
-    }
-    return false;
-  }
-  if(REGION_IDX.provSet.has(a)) return false;  /* 明确是别的省 */
-  notePass("地区未识别");
-  return true;
-}
+/* ============================================================================
+ * 地区反查、本地商品过滤、词命中统计与商贩识别计算
+ * 已纯搬家拆至 src/filter.cjs（逻辑 100% 一致，独立可测）
+ * ========================================================================== */
+const WORDF=path.join(DATA,"word-hits.json");
+const { createFilter } = require("./src/filter.cjs");
+const {
+  REGION_IDX,
+  regionOk,
+  brandFromKeyword,
+  hasAnyKeyword,
+  storageWritten,
+  matchStorage,
+  tagBrand,
+  tagStorage,
+  deviceTitle,
+  localFilter,
+  titleBlockWordsOf,
+  blockWordsOf,
+  sellerBlockWordsOf,
+  sellerIntroLooksShop,
+  sellerNameLooksShop,
+  computeSellerSuspects,
+  resetDropStats,
+  noteDrop,
+  dropStatsLine,
+  notePass,
+  dropPassLine,
+  noteWordHit,
+  pruneWordHits,
+  getWordHits,
+  snapshotWordHits,
+  restoreWordHits,
+  setSellerBlockSilent,
+  getSellerBlockSilentCount
+} = createFilter({
+  regions: REGIONS,
+  catalog: CATALOG,
+  getCfg: () => cfg,
+  getSellerBlocked: (it) => sellerBlocked(it),
+  getHits: () => hits,
+  getSellerBlocklist: () => sellerBlocklist,
+  getSellerProfiles: () => sellerProfiles,
+  publishMsOf,
+  log,
+  initialWordHits: readJSON(WORDF, {})
+});
 
 const descCache=readJSON(DESCCF,{});
 const cfg=readJSON(CFGF,{tasks:[],intervalSeconds:90,jitterSeconds:30,port:59288,publishTimeOffsetHours:0,maxDescPerRound:15});
@@ -1513,322 +1466,8 @@ async function callSearch(task,pageNo){
   return items;
 }
 
-/* 本地二次筛选：排除词 + 发布时间 */
-/* 容量匹配：256G / 256GB / 256 g（1T 对应 1024） */
-/* 标题里到底有没有写容量。用来区分「写了但是别的容量」和「一个字没写」两种情况：
-   前者该丢（写 128G 就是要 128G），后者不该丢（卖家懒得写而已）。 */
-function storageWritten(titleLower){
-  /* 尾断言只能用 [^0-9]，绝不能加 a-z：标题里"64gid已退""128Gid已退"这类连写非常常见
-     （卖家把"64G ID已退"的空格省了），加了 a-z 就会把这类当成"没写容量"而放行，
-     而它们恰恰明确写了 64G —— 条件要 256/512 就该丢。实测踩过：
-     「苹果xr美版换电池面容有问题 64gid已退不包邮到付邮费248」这条 64G 就因此混进了 hits。 */
-  return /(^|[^0-9])(\d{2,4})\s*(gb?|tb?)([^0-9]|$)/i.test(String(titleLower||""));
-}
-function matchStorage(titleLower,n){
-  if(n>=1024) return /(^|[^0-9])(1\s*tb?|1024\s*gb?)([^0-9]|$)/i.test(titleLower);
-  const re=new RegExp("(^|[^0-9])"+n+"\\s*gb?([^0-9]|$)","i");
-  return re.test(titleLower);
-}
-/* 【修「命中不准确」根因 D】keyword 本身就是品牌词时，自动兜底做品牌校验。
-   背景：面板里「品牌」默认是空数组（[]），旧版 localFilter 见到空数组就整段跳过，
-   等于 100% 信任服务端按关键词分词召回的结果。实测「苹果」这个条件里因此混进了
-   「终身质保 闪迪 256GB DDE1 固态 U 盘 读 1000MB/s」这种完全无关的商品。
-   规则：keyword 去掉空白后，若等于某个品牌别名、或包含品牌名本身，就返回该品牌 key。
-   只做"关键词里明写了品牌"这一种判断，不做模糊联想，避免把别的品类误杀。 */
-function brandFromKeyword(kw){
-  const s=String(kw||"").toLowerCase().replace(/\s+/g,"");
-  if(!s) return [];
-  for(const b of (CATALOG.brands||[])){
-    for(const k of (b.k||[])){
-      const kk=String(k).toLowerCase();
-      if(kk&&s.indexOf(kk)>=0) return [b.v];
-    }
-  }
-  return [];
-}
-function hasAnyKeyword(titleLower,list){
-  return (list||[]).some(function(k){
-    const def=(CATALOG.brands||[]).concat(CATALOG.versions||[]).find(function(x){return x.v===k;});
-    if(def&&def.k) return def.k.some(function(kk){ return titleLower.indexOf(String(kk).toLowerCase())>=0; });
-    return false;
-  });
-}
-/* ===== 平台标签匹配（优先用卖家填的真实属性） ===== */
-const LABEL_BRANDS={
-  apple:["Apple/苹果","Apple","苹果"],
-  huawei:["华为"],honor:["荣耀"],xiaomi:["小米","红米","Redmi"],
-  oppo:["OPPO"],vivo:["vivo","iQOO"],samsung:["三星"],oneplus:["一加"],
-  realme:["真我"],meizu:["魅族"],nubia:["努比亚","红魔"],sony:["索尼"],
-  nokia:["诺基亚"],zte:["中兴"],google:["Google","谷歌"]
-};
-/* 标签里是否含指定品牌 */
-function tagBrand(tags,key){
-  const want=LABEL_BRANDS[key]||[];
-  return (tags||[]).some(function(t){ return want.some(function(w){ return String(t).indexOf(w)>=0; }); });
-}
-/* 标签里的容量（返回数字，如 256 / 1024） */
-function tagStorage(tags){
-  const out=[];
-  (tags||[]).forEach(function(t){
-    const m=/^\s*(\d+)\s*(GB|TB|G|T)\s*$/i.exec(String(t));
-    if(!m) return;
-    let n=Number(m[1]);
-    if(/^T/i.test(m[2])) n=n*1024;
-    if(n===1024||n===512||n===256||n===128||n===64||n===32||n===16) out.push(n);
-  });
-  return out;
-}
-
-/* 【修「命中不准确」收尾·根因 F】「未写容量放行」只该给手机/平板，不该给配件。
-   b108 那版把「标题和标签都没写容量」一律放行，本意是救「卖家懒得写 256G」的真机，
-   实测却把一整个配件柜放了进来：AirPods 2 代 / AirPods Pro / MacBook Pro A1278 /
-   iPad mini 4 / 苹果高仿手表 —— 这些标题根本不会写「256G」，因为它们的卖点不是容量。
-   它们能凑到 ¥100-300 这个价位段，于是把真正的 256/512G 二手 iPhone 挤出面板前列。
-   收窄方式（不是恢复严格模式，那会把真机重新漏掉）：
-     只有当标题命中「手机/平板型号词」时才享受宽松放行；
-     配件、电脑、手表这类非手机品类，仍然要有可见容量才放行。 */
-const DEVICE_KEYS=[
-  "iphone",
-  "苹果x","苹果xs","苹果xr","苹果se","苹果6","苹果7","苹果8","苹果9",
-  "苹果11","苹果12","苹果13","苹果14","苹果15","苹果16","苹果17","苹果18",
-  "xsmax","xs max","iphonex","se一代","se二代","se1 ","se2 ","se3 ",
-  /* 平板/手表/Mac/AirPods：用户明确要 iPad，且这三类都是真设备。
-     旧版把它们排除在外，导致「要 iPad」和「挡配件」直接冲突 ——
-     想收 iPad 就必须关掉整个闸门，一关配件全进来。 */
-  "ipad","平板","macbook","imac","苹果电脑","watch","手表","手环","airpods"
-];
-/* 平板（iPad）**故意不算**手机：实测这一档价位（≤500）能筛到的 iPad 基本是
-   "iPad mini 4 ¥220" / "iPad pro2017 10.5寸 伊拉克成色 解锁机 ¥406" 这类古董机，
-   它们不写容量就会被放行，和真手机抢面板。想要 iPad 的人把 keyword 换成 ipad 即可，
-   那时标题通常带 64G/128G 会被容量闸门正常判定。 */
-/* 配件词表：只在「没有明确机型词」的次判定里用，用来挡「苹果保护壳 13pro」这种
-   把机型数字挂在配件名后面的标题（实测踩到：保护壳 13pro 全新 带发票 被判成手机）。 */
-const ACCESSORY_RE=/保护壳|手机壳|保护套|保护膜|贴膜|钢化膜|数据线|充电线|充电头|充电器|耳机套|耳塞|表带|表壳|支架|卡托|转接头|扩展坞|内存卡|硬盘盒|拆机|配件|后盖|外壳|排线|总成|镜片|手写笔|键盘|鼠标|收纳包|防尘塞/;
-
-function deviceTitle(titleLower){
-  const t=String(titleLower||"");
-  /* ① 先算「机型词在标题里第一次出现的位置」，-1 表示整条标题没提机型。
-     位置而不是布尔，是为了下面判配件词是不是在「卖配件」而不是「描述成色」。 */
-  let posHs=-1;
-  for(const k of DEVICE_KEYS){
-    const p=t.indexOf(k);
-    if(p>=0&&(posHs<0||p<posHs)) posHs=p;
-  }
-  /* 不带「苹果/iphone」字样的代际写法：必须紧跟 pro/max/plus/mini，
-     否则「12期免息」「保修12个月」里的纯数字会被当成机型。 */
-  const gen=/(?:^|[^0-9a-z])(?:1[1-9]|x|xr|xs)(?:\s*(?:pro|max|plus|mini))\b/.exec(t);
-  if(gen){
-    const lead=/^[^0-9a-z]/.test(gen[0])?1:0;
-    const p=gen.index+lead;
-    if(posHs<0||p<posHs) posHs=p;
-  }
-  if(posHs<0&&/(?:^|[^a-z])ip(?:hone|ad)?(?:[0-9]|$)/.test(t)) posHs=t.search(/(?:^|[^a-z])ip(?:hone|ad)?(?:[0-9]|$)/);
-  /* 兜底：标题同时写了「苹果」和容量（16/32/64/128/256/512/1024 + GB/TB），
-     按设备处理 —— 只有真机才会两个都写。实测救回「苹果ipone16promax国行256G」
-     这种机型名拼错的真机（拼成 ipone，任何词表都认不出）。 */
-  if(posHs<0&&/苹果/.test(t)&&/(^|[^0-9])(16|32|64|128|256|512|1024)\s*(gb?|tb?)([^0-9]|$)/i.test(t)) posHs=0;
-  /* ② 配件词只有两种位置才算「在卖配件」：
-        · 标题开头就是配件（手机壳 / 数据线 / 苹果保护壳）—— 卖家主语是配件；
-        · 紧跟在机型词后面（苹果13pro手机壳 / iPhone原装充电器）—— 机型是定语。
-     实测踩到两条真机被误杀：「女大自用苹果x,换过一次电池…后盖和摄像头那有一点缝隙」
-     「苹果iPhone SE一代…当配件机出！」—— 描述正文里出现"后盖/配件"是在讲成色，
-     整段一刀切会把真机丢掉，比放行配件更伤。 */
-  const acc=ACCESSORY_RE.exec(t);
-  if(acc){
-    const p=acc.index;
-    if(p<=6) return false;
-    if(posHs>=0&&p>=posHs&&p<=posHs+10) return false;
-  }
-  return posHs>=0;
-}
-
-function localFilter(task,it){
-  /* 价格哨兵值：闲鱼把"回收 / 询价 / 非卖品"类商品的 price 置成 99999999 当占位符
-     （实测命中的两条：「苹果筐，6斤一个」¥99999999、「iPhone 17 Pro Max」回收话术帖 ¥99999999）。
-     这不是真实售价，一律当"价格面议"处理，不进库 —— 否则面板里会冒出荒谬的天价，
-      按价格排序时也会被顶到最前面。 */
-  if(it.price!=null&&Number(it.price)>=1000000){ noteDrop("价格哨兵","¥"+it.price); return false; }
-  if(task.minPrice!=null&&!(it.price>=task.minPrice)){ noteDrop("低于最低价","¥"+it.price+" < "+task.minPrice); return false; }
-  if(task.maxPrice!=null&&!(it.price<=task.maxPrice)){ noteDrop("高于最高价","¥"+it.price+" > "+task.maxPrice); return false; }
-  const title=it.title||"";
-  const tl=title.toLowerCase();
-  /* 【cpvFilters 动态筛选 2026-11-04】勾了官方筛选项（品牌/容量/版本/成色…）时，
-     服务端已经按类目属性筛过一遍，本地的品牌/版本/容量三道闸门就没必要再跑——
-     它们用的是手机词表，会把「显卡」「相机」这类被服务端正确筛出来的货再误杀一次。
-     其余规则（价格/地区/屏蔽词/必须包含/信用/时间）照旧保留。 */
-  const hasCpv=!!(task.cpvFilters && typeof task.cpvFilters==="object" && Object.keys(task.cpvFilters).length);
-
-  /* 必须包含关键词：全部命中才保留（仍按标题，用于快速收敛） */
-  for(const w of (task.mustContain||[])) if(w&&tl.indexOf(String(w).toLowerCase())<0){ noteDrop("缺少必须词","需「"+w+"」"); return false; }
-
-  /* 【优化#2】地区本地兜底校验。
-     以前地区只在服务端 extraFilter 里生效，本地一次都不判 —— 服务端偶尔放跨省推荐位、
-     或配置里的省市为空时，外省货会直接进库（实测一次解屏回灌 458 条外省记录）。
-     这里再判一遍，条件与粒度规则见 regionOk() 的注释。
-     放在关键词之后、品牌等重逻辑之前：地区是硬条件，早丢早省 CPU。 */
-  if(!regionOk(task,it)){ noteDrop("非目标地区","「"+String((it&&it.area)||"未知")+"」"); return false; }
-
-  /* 【修「命中不准确」根因 E】占位价识别。
-     ¥1 / ¥0.01 / ¥9.9 这类"标价"不是真实售价，常见于代购预售帖与"拍下改价"话术帖。
-     实测混进来的：「iPhone Duo 256GB 星光白，苹果官方订单，南宁万象城Apple Store」标 ¥1，
-     它轻松通过 maxPrice=500 的上限，还会在"价格从低到高"里永远霸榜，把真实货挤到后面。
-     判定（满足全部才丢）：价格 ≤ placeholderPriceMax（默认 10 元）
-                         且标题里出现 定金/订金/预售/代购/尾款/拍下/改价/咨询/联系 之一。
-     不做"价格≤10 就丢"的一刀切：真有一元起拍、一元福利的实货，那种标题不带这些话术词。 */
-  {
-    const phMax=Number(cfg.placeholderPriceMax==null?10:cfg.placeholderPriceMax);
-    if(phMax>0&&it.price!=null&&Number(it.price)<=phMax){
-      const phRe=/(定金|订金|预售|代购|尾款|拍下|改价|咨询|联系|私聊|补差价|一元拍|预约|排队|官方订单|官网订单|京东首发|天猫首发|抢购|代抢|改单|锁单)/;
-      /* 加价话术：标价 ¥1 只是入口价，真实成交价写在后面的“+1000/加价/补差”里。
-         实测「iPhone Duo 256GB 星光白，苹果官方订单，南宁 万象城Apple Store 当面交，+1000可交」
-         标 ¥1 通过了 maxPrice=500，加 1000 后实际 1001 元，根本不该进库。
-         只在 price<=phMax（默认 10 元）区间内生效，误杀面很小：真·一元福利帖不会写 +500。 */
-      const phMarkup=/(?:[+＋]\s*\d{2,5})|(?:加价|加钱|另加|补差|再加)/;
-      if(phRe.test(tl)||phMarkup.test(tl)){ noteDrop("占位价/预售","≤"+phMax+"元 "+title.slice(0,20)); return false; }
-    }
-  }
-  /* 【修「命中不准确」根因 G】加价帖在正常价位上也必须挡：标价不是成交价。
-     上面那段只在 price<=placeholderPriceMax(10 元) 时生效，于是价签写得"正常"的加价帖直通。
-     实测（全国条件下本轮「合格品最新」那条）：
-       「iPhone duo折叠屏首发，北京西单大悦城24号10点取货，全新未拆封黑色256GB +500白色256GB +500」
-       标价 ¥500 刚好等于 maxPrice → 通过 → 被当成"12 分钟前的合格新货"报出来。
-       可 +500 之后真实成交价是 1000 元，是预算的两倍。
-     判据：标题里的 “+N” 解析出加价数字，且 标价+N > maxPrice → 丢。
-     只在「真的会超预算」时丢，且必须有 maxPrice 才判（没设上限时加价不构成超预算）。 */
-  {
-    const mx=(task.maxPrice!=null?Number(task.maxPrice):null);
-    if(mx!=null&&it.price!=null){
-      /* 【2026-11-29 修】排除手机/数码常见规格写法（如 12+256、16+512G、8G+128、+10000毫安、+120W），
-         只把真正的加价数字（如 黑色256GB +500、官网价+800、+1000可交）算进真实成交价。 */
-      const sTitle=String(title);
-      const reMk=/[+＋]\s*(\d{2,5})/g;
-      const STORAGE_SIZES={32:1,64:1,128:1,256:1,512:1,1024:1,2048:1};
-      let mk;
-      while((mk=reMk.exec(sTitle))!==null){
-        const add=Number(mk[1]);
-        if(!(add>0)) continue;
-        const after=sTitle.slice(mk.index+mk[0].length);
-        if(/^\s*(?:gb?|tb?|mb?|mah|w|hz|fps|cm|mm|kg|%|毫安|瓦|赫兹|新|折|天|个月|月|年|英寸|寸|万|像素|帧|克)\b/i.test(after)) continue;
-        if(/^\s*(?:毫安|瓦|赫兹|新|折|天|个月|月|年|英寸|寸|万|像素|帧|克)/.test(after)) continue;
-        const before=sTitle.slice(0,mk.index);
-        if(STORAGE_SIZES[add]&&/(?:^|[^\d])(?:2|3|4|6|8|12|16|18|24|32|64)\s*(?:gb?)?\s*$/i.test(before)) continue;
-        const real=Number(it.price)+add;
-        if(real>mx){ noteDrop("加价后超预算","¥"+it.price+"+"+add+"="+real+" > "+mx); return false; }
-      }
-    }
-  }
-  /* 品牌：优先用平台标签，标签没有才退回标题。
-     【修「命中不准确」根因 D】task.brands 为空时旧版整段跳过 → 完全信任服务端的分词召回。
-     实测「苹果」条件里因此收进「终身质保 闪迪 256GB DDE1 固态 U 盘 读 1000MB/s」（与苹果无关）。
-     现在 brands 为空就从 keyword 反推品牌（brandFromKeyword）；反推不出来才真的跳过
-     （比如 keyword 是「相机」「显卡」这种品类词，硬套品牌反而会误杀）。 */
-  const brandNeed=hasCpv?[]:((task.brands||[]).length?task.brands:brandFromKeyword(task.keyword));
-  if(brandNeed.length){
-    const tags=it.tags||[];
-    const hit=brandNeed.some(function(k){ return tagBrand(tags,k); });
-    if(!hit && !hasAnyKeyword(tl,brandNeed)){ noteDrop("非目标品牌","需 "+brandNeed.join("/")); return false; }
-  }
-  /* 版本：平台不提供标签，只能按文字（标题+描述） */
-  if(!hasCpv && (task.versions||[]).length && !hasAnyKeyword(tl,task.versions)){ noteDrop("非目标型号","需 "+task.versions.join("/")); return false; }
-  /* 存储容量：优先用平台标签，标签没有才退回标题 */
-  if(!hasCpv){
-    const tags=it.tags||[];
-    const st=tagStorage(tags);
-    const want=(task.storages||[]).map(Number);
-    /* 【品类自动判断 2026-11-04】不再让用户手选「手机数码/通用」。
-       keyword 能反推出手机品牌（苹果/华为/小米…）→ 按手机走机型/容量闸门、挡壳膜线；
-       反推不出来（显卡/相机/衣服/娃娃…）→ 按通用走，跳过手机专属闸门。 */
-    const generic=!brandFromKeyword(task.keyword).length;
-    if(generic){
-      /* 【v2026-11-02 通用品类】下面那整块（deviceTitle 品类纯度闸门 + storageStrict 严格模式）
-         只在「要的是手机/平板/手表/耳机」时才说得通：显卡、相机、衣服、娃娃的标题里
-         永远不会写 256G，一过 deviceTitle 就被判「非目标品类」丢掉。
-         实测：keyword=显卡 + 广西桂林，服务端自报召回 1500 条、单页取回 30 条，
-         30 条全部倒在 deviceTitle 上，命中 0 —— 不是没货，是闸门不认识显卡。
-         通用品类下只保留「用户真的填了容量」这一种判定，而且是宽松的：
-         标签或标题写了容量就按它比对，写不出来就放行（通用品类里不写容量是常态）。 */
-      if(want.length){
-        if(st.length){
-          if(!want.some(function(n){ return st.indexOf(Number(n))>=0; })){
-            noteDrop("容量不符(标签)","标签 "+st.join("/")+"GB · "+title.slice(0,20)); return false; }
-        } else if(storageWritten(tl) && !want.some(function(n){ return matchStorage(tl,Number(n)); })){
-          noteDrop("容量不符(标题)","需 "+task.storages.join("/")+"GB · "+title.slice(0,20)); return false;
-        }
-      }
-    } else if(!want.length){
-      /* 【修「命中不准确」根因 H】不筛容量时的品类纯度闸门。
-         用户场景：不限容量、但要 iPhone/iPad、不要手机壳和数据线。
-         旧版把这一整段包在 if(storages.length) 里，容量一留空，
-         deviceTitle 就不执行 —— 于是配件、游戏账号、衣服全部放行。
-         现在拆开：容量不填，就只问一句「这是不是一台设备」。
-         放行的品类：iPhone / iPad / Apple Watch / Mac / AirPods（见 DEVICE_KEYS）。 */
-      if(!deviceTitle(tl)){ noteDrop("非目标品类",title.slice(0,20)); return false; }
-    } else if(st.length){
-      /* ① 平台标签写了容量：标签是卖家填的结构化属性，比标题文字可信，严格按标签判 */
-      if(!want.some(function(n){ return st.indexOf(Number(n))>=0; })){
-        noteDrop("容量不符(标签)","标签 "+st.join("/")+"GB · "+title.slice(0,20)); return false; }
-    } else if(storageWritten(tl)){
-      /* ② 标题自己写了容量 → 按标题判。写了 128G 而条件要 256/512，就该丢 */
-      if(!want.some(function(n){ return matchStorage(tl,Number(n)); })){
-        noteDrop("容量不符(标题)","需 "+task.storages.join("/")+"GB · "+title.slice(0,20)); return false; }
-    } else if(cfg.storageStrict){
-      /* ③-a 严格模式（面板可开）：看不出容量就丢，回到旧行为 */
-      noteDrop("未写容量(严格模式)",title.slice(0,20)); return false;
-    } else if(deviceTitle(tl)){
-      /* ③-b 宽松放行（仅限手机/平板）：标题和标签都没写容量 → 放行。
-         实测一轮 88 条里 67 条栽在旧版这条规则上，其中绝大多数是「卖家标题懒得写容量」，
-         不是「容量不对」。把这类货丢掉，就是用户感觉"漏抓"的最大单一原因。
-         宁可多一条待确认，也别把真货漏在外面；放行条数单独统计，不混进"被挡掉"。 */
-      notePass("标题未写容量");
-    } else {
-      /* ③-c 非手机品类（AirPods / Apple Watch / MacBook / 数据线 / 保护壳 …）：
-         它们的标题永远不会写 256G，因为卖点不是容量；一旦放行，整个配件柜会挤满面板。
-         这类必须有可见容量才进，否则按"不是要找的机型"丢掉。 */
-      noteDrop("非手机品类(未写容量)",title.slice(0,20)); return false;
-    }
-  }
-  /* 屏蔽标题词：只比标题，命中即丢（本地过滤，不发额外请求）
-     命中顺便记一笔，面板上就能看到"这个词到底拦掉过多少条"（0 命中的可以考虑删） */
-  for(const w of titleBlockWordsOf(task)){
-    if(w&&tl.indexOf(String(w).toLowerCase())>=0){ noteDrop("标题屏蔽词","「"+w+"」"); noteWordHit("标题",w,it.itemId); return false; }
-  }
-  /* 屏蔽卖家词：只比卖家昵称，命中即丢（同样本地即时过滤，昵称是搜索结果里直接带的）
-     命中也记一笔，面板上和标题/内容屏蔽词共用一套命中计数 */
-  for(const w of sellerBlockWordsOf(task)){
-    const sn=String((it&&it.seller)||"").toLowerCase();
-    if(w&&sn.indexOf(String(w).toLowerCase())>=0){ noteDrop("卖家屏蔽词","「"+w+"」"); noteWordHit("卖家",w,it.itemId); return false; }
-  }
-
-  /* 自动商贩屏蔽（seller-blocklist.json）：按 seller_id 拦，命中即丢。
-     与上面的"卖家屏蔽词"是两套东西：那个是用户手打的昵称关键词，这个是自动/手动确认的整个卖家。
-     这里只做"新货不进门"；已经躺在 hits 里的历史记录由面板显示时再过滤一次。 */
-  {
-    const bl=sellerBlocked(it);
-    if(bl){
-      if(sellerBlockLogSilent){
-        sellerBlockSilentCount++;
-      }else{
-        log("   [自动屏蔽卖家] "+((it.title||"").slice(0,24))+" ← 卖家 "+(bl.name||it.seller||""));
-      }
-      noteDrop("自动屏蔽卖家",(bl.name||it.seller||""));
-      return false;
-    }
-  }
-
-  /* 卖家信用（本地过滤） */
-  const need=task.credit||"";
-  if(need){
-    const RANK={"一般":1,"良好":2,"优秀":3,"极好":4};
-    const got=RANK[it.credit]||0;
-    if(got<(RANK[need]||0)){ noteDrop("信用不足","需"+need+" 实为"+(it.credit||"未知")); return false; }
-  }
-  const days=Number(task.publishDays||0);
-  if(days>0&&it.publishTimeAdjusted){
-    const age=(Date.now()-it.publishTimeAdjusted)/86400000;
-    if(age>days){ noteDrop("超出发布天数",Math.round(age)+"天 > "+days+"天"); return false; }
-  }
-  return true;
-}
+/* 本地二次筛选（storageWritten / matchStorage / brandFromKeyword / hasAnyKeyword / tagBrand / tagStorage / deviceTitle / localFilter）
+   已纯搬家至 src/filter.cjs，顶部已解构引入。 */
 
 /* ===== 读取商品详情文案（拦截页面自身请求，约 0.7~1.3 秒） ===== */
 async function fetchDesc(itemId){
@@ -1908,23 +1547,7 @@ async function getDesc(itemId){
   return d;
 }
 
-/* 完整描述是否命中屏蔽词：返回 true = 保留，false = 丢弃
-   三栏分开：
-     · excludeWords        = 屏蔽标题词（只比标题，本地即时过滤，不花额外请求）
-     · descExcludeWords    = 屏蔽内容词（要比【商品完整页正文】，需要读详情，每轮有配额）
-     · sellerBlockWords    = 屏蔽卖家词（只比卖家昵称，本地即时过滤，不花额外请求） */
-function titleBlockWordsOf(task){
-  return (task.excludeWords||[]).filter(Boolean);
-}
-function blockWordsOf(task){
-  return (task.descExcludeWords||[]).filter(Boolean);
-}
-/* 卖家屏蔽词：按卖家昵称匹配，命中即丢。
-   和「屏蔽标题词」同属本地即时过滤 —— 昵称是搜索结果里直接带的（ex.userNickName），
-   不需要额外请求，所以不占"读详情"的配额。 */
-function sellerBlockWordsOf(task){
-  return (task.sellerBlockWords||[]).filter(Boolean);
-}
+/* titleBlockWordsOf / blockWordsOf / sellerBlockWordsOf 已迁至 src/filter.cjs */
 
 /* ===== 自动识别商贩（按卖家出现频次）=====
    为什么单独一份名单文件，而不是把商贩塞进 sellerBlockWords：
@@ -2017,13 +1640,7 @@ function sellerProfileNeed(sids){
   }
   return out;
 }
-/* 简介里的商家关键词。实测：已屏蔽 21/39(54%) 命中，未屏蔽 12/69(17%) 命中。
-   注意别加「原装/正品/全新」这种个人卖家也爱写的词 —— 会把散户一起圈进来。 */
-function sellerIntroLooksShop(s){
-  const t=String(s||"");
-  if(t.length<4) return false;
-  return /实体店|批发|库存|现货|回收|置换|新机|二手|数码|专业|厂家|代理|拿货|同行|档口|出货|质保|包换|售后|走量|支持验机|批量/.test(t);
-}
+/* sellerIntroLooksShop 已迁至 src/filter.cjs */
 let sprofBusy=false, sprofFailRun=0, sprofLastAt=0;
 /* 真正去查。串行 + 固定间隔，绝不能和扫描并发 —— 一个 page 上同时跑两个 evaluate 会互相打断。 */
 function sellerProfileProbe(sids){
@@ -2156,79 +1773,7 @@ async function probeSellerProfilesRound(){
      （枝忧iPad数码店 100%、咘咘数码店 98%、大滕小滕都姓滕 91%），完全不可分。
    · 标题模板化也不能当信号：能抓 26 个但那批里混着「夏日终曲」「真的讨厌吃葱花」
      这种明显在出个人闲置的。 */
-function sellerNameLooksShop(name){
-  const s=String(name||"");
-  if(!s) return false;
-  return /数码|通讯|手机|回收|置换|优品|严选|科技|商行|旗舰|专卖|批发|维修|电子|商城|店|配件|靓机|二手|当铺|典当|通讯行/.test(s);
-}
-function computeSellerSuspects(){
-  if(!cfg.autoBlockSellers) return [];
-  const min=Math.max(2,Number(cfg.autoBlockMinCount||5));          /* 信号 A 的条数门槛 */
-  const days=Math.max(1,Number(cfg.autoBlockWindowDays||7));       /* 改成 7 天（原 3 天） */
-  const useName=cfg.autoBlockByName!==false;                       /* 信号 C：默认开 */
-  const useDeals=!!cfg.autoBlockByDeals;                           /* 信号 B：默认关 */
-  const minDeals=Math.max(1,Number(cfg.autoBlockMinDeals||100));
-  /* 信号 D（第三路）：卖家主页。默认开。
-     它和频次是互补的 —— 频次看「在我们这个搜索词下挂了几条」，
-     主页看「这个号本身有多大」，能抓到只命中 1 条但库存几百件的大商贩。 */
-  const useShop=cfg.autoBlockByShop!==false;
-  const minItems=Math.max(1,Number(cfg.autoBlockMinItems||40));    /* 宝贝数门槛，实测 40 是召79%/误20% 的拐点 */
-  const cut=Date.now()-days*86400000;
-  const m={};   /* key -> {name,count,rate,deals,newest} */
-  const eat=function(h){
-    if(!h) return;
-    /* 【修】旧版 `h.publishTime||h.publishAt||h.publishTimeAdjusted` 会拿到
-       "2026/10/21 17:10:36" 这种字符串去做 `ts<cut` 数值比较 → 恒 false，
-       publishAt 是字符串时同一卖家会被重复计数/时序错乱。统一走数值。 */
-    const ts=publishMsOf(h);
-    if(!ts||ts<cut) return;
-    const key=h.sellerId||("nick:"+(h.seller||""));
-    if(key==="nick:"||key==="nick:undefined") return;
-    if(!m[key]) m[key]={name:h.seller||"",count:0,rate:h.sellerRate||"",deals:h.sellerDeals||0,newest:ts};
-    m[key].count++;
-    if(ts>m[key].newest) m[key].newest=ts;
-    if(h.sellerRate) m[key].rate=h.sellerRate;
-    if(h.sellerDeals) m[key].deals=h.sellerDeals;
-  };
-  for(const h of hits) eat(h);
-  /* 把已屏蔽卖家的历史货也算进来（否则大户一清、阈值就再也够不到） */
-  for(const k in sellerBlocklist){
-    const e=sellerBlocklist[k];
-    if(!e) continue;
-    if(Array.isArray(e.hidden)) for(const h of e.hidden) eat(h);
-  }
-  const out=[];
-  for(const k in m){
-    const e=m[k];
-    /* 各路信号取并集，每项记下是因为哪条进来的，面板能显示给用户看 */
-    const why=[];
-    if(e.count>=min) why.push("频次 " + e.count + " 条");
-    if(useName && e.count>=2 && sellerNameLooksShop(e.name)) why.push("昵称像商家");
-    if(useDeals && e.count>=1 && (e.deals||0)>=minDeals) why.push("评价 " + e.deals);
-    /* 信号 D：主页。只在「查到了主页数据」时才判 —— 没查到不等于不是商贩，
-       不能因为探测失败就把人放过去，也不能因此算他没嫌疑，所以纯粹是"查到了就多一条证据"。 */
-    let prof=null;
-    if(useShop){
-      prof=sellerProfiles[k]||null;
-      if(prof){
-        const it=Number(prof.items||0);
-        if(it>=minItems) why.push("主页 " + it + " 件在售");
-        else if(sellerIntroLooksShop(prof.intro)) why.push("简介像商家");
-      }
-    }
-    if(!why.length) continue;
-    out.push({sellerId:k,name:e.name||("卖家 "+k.slice(0,6)),count:e.count,rate:e.rate||"",deals:e.deals||0,newest:e.newest,blocked:!!sellerBlocklist[k],why:why.join(" · "),
-      /* 面板要展示主页那两个数字，直接带上，省得前端再查一次 */
-      shopItems:prof?Number(prof.items||0):null,shopIntro:prof?String(prof.intro||""):"",shopLvl:prof?String(prof.lvl||""):"",shopBq:prof?String(prof.bq||""):""});
-  }
-  /* 排序：先按命中信号数（两路都中的更可疑），再按条数 */
-  out.sort(function(a,b){
-    const wa=(a.why||"").split(" · ").length, wb=(b.why||"").split(" · ").length;
-    if(wb!==wa) return wb-wa;
-    return b.count-a.count;
-  });
-  return out;
-}
+/* sellerNameLooksShop / computeSellerSuspects 已迁至 src/filter.cjs */
 function updateSellerSuspects(){
   try{
     const list=computeSellerSuspects();
@@ -2295,70 +1840,8 @@ async function descPass(task,it){
   return true;
 }
 
-/* ===== 屏蔽词命中统计 =====
-   面板上每个屏蔽词后面显示"命中 N"，用来判断哪些词真有用、哪些可以删。
-   同一个商品（itemId）对同一个词只记一次，避免每轮重复计数把数字刷爆；
-   每个词只保留最近 300 个 itemId 做去重，所以内存和文件都不会无限长。 */
-const WORDF=path.join(DATA,"word-hits.json");
-let wordHits=readJSON(WORDF,{});
-function noteWordHit(kind,word,itemId){
-  const k=kind+"|"+String(word);
-  let e=wordHits[k];
-  if(!e||typeof e!=="object") e=wordHits[k]={count:0,lastAt:0,recent:[]};
-  if(!Array.isArray(e.recent)) e.recent=[];
-  if(itemId){
-    if(e.recent.indexOf(String(itemId))>=0) return;   /* 这条商品已经为这个词记过一次 */
-    e.recent.push(String(itemId));
-    if(e.recent.length>300) e.recent.splice(0,e.recent.length-300);
-  }
-  e.count=(Number(e.count)||0)+1;
-  e.lastAt=Date.now();
-}
-/* ===== 每轮丢弃原因统计 =====
-   作用：把"这个条件到底没货，还是货被条件挡掉了"这件事变成可看的数字。
-   以前 localFilter 直接 return false，丢了什么都不留痕，用户只能看到"命中就几条"，
-   分不清是市场没货还是自己条件太窄 —— 这是"命中不准确/有漏"最容易被误判成程序 bug 的地方。
-   只统计、不落盘（每轮清零），日志末尾打一行汇总。 */
-let dropStats={};
-/* 【2026-11-04】基线期把「自动屏蔽卖家」日志合并成一行摘要：基线翻历史页时同一卖家几十条商品
-   会被逐条打日志刷屏，只计数、结束时汇总一条。常规轮照旧逐条打。 */
-let sellerBlockLogSilent=false;
-let sellerBlockSilentCount=0;
-function noteDrop(reason,detail){
-  const k=String(reason||"其他");
-  dropStats[k]=(dropStats[k]||0)+1;
-  if(detail&&!dropStats["_ex_"+k]) dropStats["_ex_"+k]=String(detail).slice(0,40);
-}
-function dropStatsLine(){
-  const ks=Object.keys(dropStats).filter(function(k){ return k.indexOf("_ex_")!==0&&k.indexOf("_pass_")!==0; });
-  if(!ks.length) return "";
-  ks.sort(function(a,b){ return dropStats[b]-dropStats[a]; });
-  return ks.map(function(k){ return k+" "+dropStats[k]; }).join(" · ");
-}
-/* 「宽松放行」：这些条没被挡掉、已经进了候选，只是值得让用户知道其中有多少条是
-   因为【看不出容量】才放行的。单独一行打印，绝不混进「被条件挡掉」的数字里，
-   否则又变成新的说不清。 */
-function notePass(reason){
-  const k="_pass_"+String(reason||"其他");
-  dropStats[k]=(dropStats[k]||0)+1;
-}
-function dropPassLine(){
-  const ks=Object.keys(dropStats).filter(function(k){ return k.indexOf("_pass_")===0; });
-  if(!ks.length) return "";
-  ks.sort(function(a,b){ return dropStats[b]-dropStats[a]; });
-  return ks.map(function(k){ return k.slice(6)+" "+dropStats[k]; }).join(" · ");
-}
-function pruneWordHits(){
-  const keep={};
-  const cut=Date.now()-60*86400000;   /* 60 天没命中的词不带进文件，避免越攒越大 */
-  Object.keys(wordHits).forEach(function(k){
-    const e=wordHits[k];
-    if(!e||typeof e!=="object") return;
-    if((Number(e.lastAt)||0)<cut) return;
-    keep[k]={count:Number(e.count)||0,lastAt:Number(e.lastAt)||0,recent:Array.isArray(e.recent)?e.recent:[]};
-  });
-  wordHits=keep;
-}
+/* 屏蔽词命中统计（wordHits/noteWordHit/pruneWordHits）与每轮丢弃原因统计（dropStats/noteDrop/notePass）
+   已纯搬家至 src/filter.cjs，顶部已解构引入。 */
 
 /* ===== seen.json 清理（防无限增长）=====
    背景：seen 是"这个商品已经见过/已经报过"的唯一判据，只写不删。
@@ -2993,7 +2476,7 @@ async function __scanOnceImpl(opts){
           条件过滤明细：容量不符(标题) 135 · 非目标品牌 15 …
        去重才 88 条，怎么可能有 135 条栽在容量上 —— 用户看到只会以为自己漏了一大堆货。
        数字越跑越大，还会把「本轮真的挡了 0 条」糊成「挡了 300 条」，完全失去诊断价值。 */
-    dropStats={};
+    resetDropStats();
     /* 这几个变量必须在 try 之外声明：catch 分支（限流处理）要用它们保住基线进度，
        放在 try 里会变成块级作用域，catch 里读到就是 ReferenceError。 */
     let needDeep=false, dp=0, perRun=0, startPg=1, deepFailedAt=0, taskSig="";
@@ -3350,8 +2833,7 @@ async function __scanOnceImpl(opts){
       if(lastSearchMeta.declared!=null) st.declared=lastSearchMeta.declared;
       TASK_STATUS[st.name]=st;
       /* 【2026-11-04】基线期合并自动屏蔽卖家日志：翻历史页时逐条打会刷屏。 */
-      sellerBlockLogSilent=!!(needDeep||seedPendingHas(task.name));
-      sellerBlockSilentCount=0;
+      setSellerBlockSilent(!!(needDeep||seedPendingHas(task.name)));
       const items=uniqRaw.filter(it=>localFilter(task,it));
       /* 【修「依然有错」：两个新鲜度口径必须分开说，别再混成一个数字】
          旧版这里只打一个 st.newestAgoMinutes，它来自 L2226 的 uniqRaw 全体，
@@ -3558,7 +3040,7 @@ async function __scanOnceImpl(opts){
            只是其中有一部分是「标题和标签都没写容量」才放行的，用户可能想复核。 */
         const pf=dropPassLine();
         if(pf) log("   宽松放行："+pf+"（这些没被挡掉；标题没写容量，可能是真货也可能是别的容量）");
-        if(sellerBlockSilentCount>0) log("   基线期自动屏蔽卖家 "+sellerBlockSilentCount+" 条（已合并，不逐条列出）");
+        if(getSellerBlockSilentCount()>0) log("   基线期自动屏蔽卖家 "+getSellerBlockSilentCount()+" 条（已合并，不逐条列出）");
       }
     }catch(e){
       const msg=String(e.message||"");
@@ -3741,7 +3223,7 @@ async function __scanOnceImpl(opts){
   if(freshAll.length||seeded||freshChanged||wantSeedRound||writeRound>=10){
     pruneSeen();      /* 先按"过期 + 硬上限"瘦身，再落盘，避免文件无限增长 */
     writeJSON(SEENF,seen); writeJSON(HITSF,hits); writeJSON(DESCCF,descCache);
-    pruneWordHits(); writeJSON(WORDF,wordHits);
+    pruneWordHits(); writeJSON(WORDF,getWordHits());
     writeRound=0;
   }
   /* 推送前把 itemId → task 建好：综合分要用任务的 minPrice/maxPrice 算"这件货在
@@ -4226,7 +3708,7 @@ function startProxy(){
     if(u.startsWith("/__scan/wordstats")){
       /* 屏蔽词命中统计：{"标题|壳":{count,lastAt}, "内容|进水":{...}} */
       res.writeHead(200,{"content-type":"application/json; charset=utf-8"});
-      return res.end(JSON.stringify({ok:true,stats:wordHits}));
+      return res.end(JSON.stringify({ok:true,stats:getWordHits()}));
     }
     /* ===== 推送自检：POST /__scan/notifytest =====
        面板上每个渠道后面有个「测试」按钮。不发真货，发一条样例消息，
@@ -5205,7 +4687,7 @@ function startProxy(){
         const seenFlag={};
         const maxP=Math.max(1,Math.min(10,Number(dq.get("pages")||cfg.incrementalPages)||3));
         await withPageLock("diag",async function(){
-          const wsave=JSON.stringify(wordHits);
+          const wsave=snapshotWordHits();
           try{
             for(let pg=1; pg<=maxP; pg++){
               if(pg>1) await nap(1200);
@@ -5215,8 +4697,8 @@ function startProxy(){
               for(const it of list){
                 if(seenFlag[it.itemId]) continue;
                 seenFlag[it.itemId]=1;
-                sellerBlockLogSilent=false;
-                dropStats={};
+                setSellerBlockSilent(false);
+                resetDropStats();
                 let ok=false;
                 try{ ok=localFilter(task,it); }catch(e){ rows.push({page:pg,itemId:it.itemId,filtErr:String(e.message).slice(0,80)}); continue; }
                 const dl=dropStatsLine();
@@ -5228,7 +4710,7 @@ function startProxy(){
             }
           }finally{
             /* wordHits 还原：localFilter 里的 noteWordHit 会累加计数，诊断不该留痕 */
-            try{ for(const k in wordHits) delete wordHits[k]; Object.assign(wordHits,JSON.parse(wsave)); }catch(e){}
+            restoreWordHits(wsave);
           }
         });
         const good=rows.filter(r=>!r.error&&!r.filtErr);
