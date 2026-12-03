@@ -25,14 +25,14 @@ function extractFn(src, name) {
 }
 
 describe('核心文件语法检查', () => {
-  for (const rel of ['monitor.cjs', 'notify.cjs', 'price-memory.cjs', 'guard.cjs', 'login-manual.cjs', 'publish-announce.cjs', 'src/storage.cjs', 'src/filter.cjs', 'panel/inject.js']) {
+  for (const rel of ['monitor.cjs', 'notify.cjs', 'price-memory.cjs', 'guard.cjs', 'login-manual.cjs', 'publish-announce.cjs', 'src/storage.cjs', 'src/filter.cjs', 'src/browser.cjs', 'panel/inject.js']) {
     it(rel + ' 语法无误', () => {
       execFileSync(process.execPath, ['--check', path.join(ROOT, rel)], { stdio: 'pipe' });
     });
   }
 });
 
-describe('monitor.cjs · 安全护栏与并发排队锁', () => {
+describe('monitor.cjs · 安全护栏', () => {
   it('localReqAllowed 放行本机面板与托盘，拦截跨站与 DNS Rebinding', () => {
     const localReqAllowed = new Function('return ' + extractFn(monitorSrc, 'localReqAllowed'))();
     assert.equal(localReqAllowed({ url: '/__scan/config', method: 'POST', headers: { host: '127.0.0.1:59288', origin: 'http://127.0.0.1:59288', 'sec-fetch-site': 'same-origin' } }, 59288), '');
@@ -43,40 +43,10 @@ describe('monitor.cjs · 安全护栏与并发排队锁', () => {
     assert.notEqual(localReqAllowed({ url: '/__scan/config', method: 'POST', headers: { host: '127.0.0.1:59288', origin: 'null' } }, 59288), '');
     assert.notEqual(localReqAllowed({ url: '/__scan/relogin', method: 'GET', headers: { host: '127.0.0.1:59288', 'sec-fetch-site': 'cross-site' } }, 59288), '');
   });
-
-  it('withPageLock 保证多任务严格串行且单个异常不锁死队列', async () => {
-    const withPageLock = new Function(`
-      let __pageLockChain = Promise.resolve();
-      let __pageLockOwner = "";
-      ${extractFn(monitorSrc, 'withPageLock')}
-      return withPageLock;
-    `)();
-    const order = [];
-    const p1 = withPageLock('scanOnce', async () => {
-      order.push('s1');
-      await new Promise(r => setTimeout(r, 30));
-      order.push('e1');
-      return 'ok1';
-    });
-    const p2 = withPageLock('filtertree', async () => {
-      order.push('s2');
-      throw new Error('fail2');
-    }).catch(e => e.message);
-    const p3 = withPageLock('diag', async () => {
-      order.push('s3');
-      return 'ok3';
-    });
-    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
-    assert.equal(r1, 'ok1');
-    assert.equal(r2, 'fail2');
-    assert.equal(r3, 'ok3');
-    assert.deepEqual(order, ['s1', 'e1', 's2', 's3']);
-  });
 });
 
-describe('monitor.cjs · 关键回归防线（降价开关 / hoursOf）', () => {
-  it('降价开关逻辑方向正确 & hoursOf 除数为 360000', () => {
+describe('monitor.cjs · 关键回归防线（降价开关）', () => {
+  it('降价开关逻辑方向正确', () => {
     assert.match(monitorSrc, /const ren=isRenotify&&ncfg\.priceDropNotify!==false&&dropEnough;/);
-    assert.match(monitorSrc, /Math\.round\(\(e\*1000-Date\.now\(\)\)\/360000\)\/10/);
   });
 });

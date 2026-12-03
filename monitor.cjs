@@ -131,39 +131,7 @@ priceMemory.bindLogger(log);
 notifyLayer.bindPriceMemory(priceMemory);
 
 
-/* 取签名 token（_m_h5_tk）必须按【域名】挑，不能 cs.find() 抓第一个。
-   原因（2026-10-21 实测踩到）：同一个浏览器上下文里 .goofish.com 和 .taobao.com
-   各有一个同名的 _m_h5_tk，两者是**完全不同**的签名密钥。cs.find() 只看名字、
-   返回数组里第一个，于是可能把 taobao 的 token 拿去给 goofish 的 mtop 算 sign，
-   MD5 一变服务端就回 `FAIL_SYS_ILLEGAL_ACCESS::非法请求`。
-   这个错误的迷惑之处：它长得像封号/限流，实际只是取错域；
-   而且 taobao 那份过期消失后（本次就是 16:23:58 过期）程序会「自己好」。
-   排序：先精确 goofish 域，再退回非 taobao 域，最后才兜底任意同名 cookie。 */
-function goofishTokenOf(list){
-  const arr=Array.isArray(list)?list:[];
-  const tk=arr.filter(function(c){ return c&&c.name==="_m_h5_tk"; });
-  if(!tk.length) return "";
-  const score=function(c){
-    const d=String(c.domain||"").toLowerCase();
-    if(d==="www.goofish.com") return 0;
-    if(d==="goofish.com"||d===".goofish.com") return 1;
-    if(d.indexOf("goofish")>=0) return 2;
-    if(d.indexOf("taobao")>=0||d.indexOf("tmall")>=0||d.indexOf("alicdn")>=0) return 9;
-    return 5;
-  };
-  tk.sort(function(a,b){ return score(a)-score(b); });
-  return String(tk[0].value||"").split("_")[0];
-}
-/* 直接取整个 cookie 值（含 _过期时间戳 后缀），少数场景需要原样比对 */
-function goofishTokenRaw(list){
-  const arr=Array.isArray(list)?list:[];
-  const tk=arr.filter(function(c){ return c&&c.name==="_m_h5_tk"; });
-  if(!tk.length) return "";
-  tk.sort(function(a,b){
-    return (String(a.domain||"").indexOf("goofish")>=0?0:9)-(String(b.domain||"").indexOf("goofish")>=0?0:9);
-  });
-  return String(tk[0].value||"");
-}
+/* goofishTokenOf / goofishTokenRaw 已纯搬家至 src/browser.cjs */
 
 /* ===== 闲鱼支持的筛选目录（全部实测验证过） ===== */
 const CATALOG={
@@ -433,8 +401,7 @@ let netErrRounds=0;
 const STALE_MIN_AGO=300;          /* 最新一条超过 5 小时 = 本轮判定为旧数据 */
 const STALE_ROUNDS_TO_REBUILD=3;  /* 连续这么多轮旧数据才动手，避免偶发抖动误触发 */
 const SESSION_REBUILD_MAX=3;      /* 一次运行最多重建 3 次，防止和平台死磕 */
-let staleRounds=0;                /* 已连续多少轮拿到旧数据 */
-let sessionRebuilds=0;            /* 本次运行已重建几次会话 */
+/* staleRounds / sessionRebuilds 已归 bstate（src/browser.cjs）统一管理 */
 function isNetErr(msg){ return NET_ERR_RE.test(String(msg||"")); }
 /* 把一句很长的 playwright 报错压成人能读的一句话：
    原文形如「打开搜索页失败: page.goto: net::ERR_INTERNET_DISCONNECTED at https://…\nCall log:\n  - navigating to …」
@@ -503,239 +470,66 @@ let bootAt=Date.now();      /* 进程启动时刻，用于算运行时长 */
 /* 轮次号在启动 IIFE 里声明（let round=0），http 接口那层看不到它 ——
    这里单独镜像一份模块级变量，主循环每轮同步，体检端点读这个。 */
 let roundNo=0;
-let ctx=null,page=null,stop=false;
-/* 【2026-11-29 浏览器单页排队锁】
-   主扫描(scanOnce)、查卖家主页(sellerProfileProbe)、拉官方筛选项(filtertree)、诊断(diag)、
-   重建会话(hardRebuildSession)共用同一个全局 page。没有排队锁时并发触发会互相打断 goto/route。
-   仅加在互不嵌套的顶层入口上，内部 callSearch/fetchDesc 不再重入加锁，绝不死锁。 */
-let __pageLockChain=Promise.resolve();
-let __pageLockOwner="";
-function withPageLock(label,fn){
-  const prev=__pageLockChain;
-  let release=null;
-  const gate=new Promise(function(r){ release=r; });
-  __pageLockChain=prev.then(function(){ return gate; },function(){ return gate; });
-  return prev.then(function(){
-    __pageLockOwner=String(label||"");
-    return Promise.resolve().then(fn);
-  }).finally(function(){
-    if(__pageLockOwner===String(label||"")) __pageLockOwner="";
-    try{ release(); }catch(e){}
-  });
-}
-
-/* 关键：Chromium 正常关闭时会删掉"会话级 cookie"（_l_g_ / cookie17 / _nk_ / uc1 / munb 等），
-   只留下 unb 这类带过期时间的 —— 结果就是网站把我们当游客，只给约 6 小时前的降级数据。
-   所以启动时把登录时存下来的完整 cookie 还原回去。 */
-const COOKIEF=path.join(DATA,"cookies.json");
-async function restoreCookies(){
-  try{
-    if(!fs.existsSync(COOKIEF)) return 0;
-    const cs=JSON.parse(fs.readFileSync(COOKIEF,"utf8"));
-    if(!Array.isArray(cs)||!cs.length) return 0;
-    await ctx.addCookies(cs.map(function(c){
-      return {name:c.name,value:c.value,domain:c.domain,path:c.path||"/",
-        expires:(typeof c.expires==="number"?c.expires:-1),
-        httpOnly:!!c.httpOnly,secure:!!c.secure,sameSite:c.sameSite||"Lax"};
-    }));
-    return cs.length;
-  }catch(e){ log("还原 cookie 失败: "+String(e.message).slice(0,90)); return 0; }
-}
-async function saveCookies(){
-  if(loggedOut) return 0;   /* 退出账号后：别把游客态回写覆盖掉已清空的凭证 */
-  try{
-    const cs=await ctx.cookies();
-    /* 【2026-11-04 防覆盖】这家网站的登录凭证（sgcookie / tfstk）会随浏览器正常关闭一起被删，
-       而本函数是"全量覆盖写" —— 某次重启后 ctx.cookies() 里已经缺了它们，
-       这一写就把"残废状态"永久钉死在磁盘上，之后每次启动只能还原出一份没有登录态的 cookie，
-       程序从此以游客身份抓到 6 小时前的旧数据，日志里一句话都不说。
-       实测证据：11/4 13:43 那份 cookies.json（29 条，无 sgcookie/tfstk）就是这么来的；
-       重新扫码后最新货立刻从"6 小时前"变回"13 分钟前"。
-       规则：新集合里两个登录主凭证【都没有】→ 跳过本次写入，保留磁盘上原有那份。
-             只要有一个在就照常写（_m_h5_tk 需要每轮轮换，不能一刀切不写）。 */
-    const names=new Set((cs||[]).map(function(c){return c.name;}));
-    if(!names.has("sgcookie")&&!names.has("tfstk")){
-      if(!saveCookies._warned){
-        saveCookies._warned=true;
-        log("⚠ 本次抓到的 cookie 里没有 sgcookie / tfstk（登录凭证），已跳过写入，保留磁盘上原有那份");
-      }
-      return 0;
-    }
-    saveCookies._warned=false;
-    atomicWriteFileSync(COOKIEF,JSON.stringify(cs,null,1));
-    return cs.length;
-  }catch(e){ return 0; }
-}
-saveCookies._warned=false;
-
-/* ===== 面板内扫码登录（v2026-10-21）=====
-   以前的登录流程有四步：停监控 → 弹一个可见浏览器窗口 → 扫码 → 重启监控。
-   其中有两步纯粹是为了"别抢 data\browser-profile 这把锁"。
-   实测发现登录身份 100% 存在 data\cookies.json（33 条）里，browser-profile 只是缓存 ——
-   把 cookies.json 注入一个全新 profile，首页立刻就是登录态（unb=你的账号ID）。
-   所以改成：
-     · 用【另一个独立 profile】(data\login-profile) 在后台无头打开 passport 登录页
-     · 把二维码 canvas 截成 PNG，面板里直接 <img> 显示
-     · 手机扫一下，这里轮询到 unb 出现 → 把新 cookie 注入正在跑的 ctx（addCookies）
-     · 不停监控、不弹窗口、不重启
-   ---- 已验证的前提（别再改回去）：
-     · headless 必须带 --headless=new + 真实 UA，否则 passport 页返回"非法访问"
-     · 二维码是 <canvas> 148×148，canvas.toDataURL() 抛 SecurityError（跨域污染），
-       只能用 page.screenshot({clip}) 截像素
-     · 独立 profile 与 monitor 的 browser-profile 互不干扰（并发启动实测 184ms 成功） */
-const LOGINPROF=path.join(DATA,"login-profile");
-let loginSess=null;            /* {ctx,page,at,png,err,baseUnb} */
-let loginOkAt=0, loginOkUnb=null;   /* 最近一次扫码成功（面板据此收横幅） */
-let loggedOut=false;              /* 退出账号后：挡 saveCookies 回写，重新扫码成功才解除 */
-let loginIdleTimer=null;
-
-function loginSessClose(){
-  const s=loginSess; loginSess=null;
-  if(loginIdleTimer){ clearInterval(loginIdleTimer); loginIdleTimer=null; }
-  if(!s||!s.ctx) return;
-  try{ s.ctx.close().catch(function(){}); }catch(e){}
-}
-/* 用户点了二维码又直接关掉网页（没点"取消"）的话，后台那个登录页会一直挂着吃内存。
-   10 分钟没有任何请求就自己收掉（用 lastHit 而不是 at —— at 是"开始等待"用来算秒数，
-   每轮询一次就刷它的话，面板上永远显示"已等待 0 秒"）。 */
-function loginIdleGuard(){
-  if(loginIdleTimer) return;
-  loginIdleTimer=setInterval(function(){
-    if(!loginSess){ if(loginIdleTimer){ clearInterval(loginIdleTimer); loginIdleTimer=null; } return; }
-    if(Date.now()-(loginSess.lastHit||0)>600000){
-      log("面板扫码登录：10 分钟没动静，自动关闭后台登录页。");
-      loginSessClose();
-    }
-  },30000);
-  try{ loginIdleTimer.unref&&loginIdleTimer.unref(); }catch(e){}
-}
-
-async function loginSessStart(){
-  if(loginSess&&loginSess.ctx) return loginSess;
-  loginSessClose();
-  const args=["--ignore-certificate-errors","--no-sandbox","--disable-blink-features=AutomationControlled",
-    "--headless=new","--window-size=1280,900","--disk-cache-size=268435456"];
-  /* 【2026-11-05 修：二维码糊到扫不出来】
-     登录页二维码 canvas 内部是 176×176，CSS 只显示 148×148。
-     deviceScaleFactor 默认 1 时 Playwright 按 CSS 尺寸出图 → 截图正好 148×148，
-     等于把 176 压成 148（0.84 倍非整数缩放），模块边界全糊：
-     实测中间灰占比 29.8%，手机很难扫出来。
-     给到 3 之后截图 444×444、中间灰 12.1%，边缘干净。
-     只影响这个后台登录页的渲染精度，跟主扫描互不影响。 */
-  const c=await chromium.launchPersistentContext(LOGINPROF,{
-    headless:false,userAgent:UA,locale:"zh-CN",viewport:{width:1440,height:1000},
-    deviceScaleFactor:3,
-    serviceWorkers:"block",args:args});
-  /* 【2026-11-05】这里原来是 headless:true —— Playwright 在 headless 模式下会去找
-     chromium_headless_shell-<rev>，那个目录已按用户要求删掉（省 269MB），于是
-     /__scan/qr 一律 500「Executable doesn't exist」，面板二维码永远出不来。
-     现在改成 headless:false（Playwright 用完整 chromium-1228/chrome-win64/chrome.exe）
-     再靠上面 args 里的 --headless=new 让它自己无头运行 —— 与主扫描完全同一个模式，
-     屏幕上不弹窗，指纹也比老 headless shell 好。 */
-  const p=c.pages()[0]||await c.newPage();
-  try{ p.setDefaultTimeout(45000); }catch(e){}
-  /* login-profile 是持久化目录，上次扫码的登录态还留着。不清掉的话：
-       ① 打开的就是"已登录"页面，根本不出二维码
-       ② 一打开就把旧 unb 当成"刚扫到"，面板立刻假报登录成功
-     所以进会话第一步就是把它清成未登录态。 */
-  let baseUnb=null;
-  try{
-    await c.clearCookies();
-    const cs=await c.cookies();
-    baseUnb=(cs.find(function(x){return x.name==="unb";})||{}).value||null;
-  }catch(e){}
-  loginSess={ctx:c,page:p,at:Date.now(),lastHit:Date.now(),png:null,err:"",baseUnb:baseUnb,finishing:false};
-  loginIdleGuard();
-  log("面板扫码登录：后台登录页已打开（独立 profile，不影响正在跑的扫描）");
-  return loginSess;
-}
-
-/* 生成/刷新二维码 PNG。返回 Buffer。
-   必须串行：用户手快连点「换一张码」会并发打进来，多个 page.goto 同时跑同一个页面
-   会互相打断，后到的全报 "Execution context was destroyed"（实测 4 并发 1 成 3 败）。 */
-let loginQrChain=Promise.resolve();
-function loginSessQr(forceNew){
-  const run=loginQrChain.then(function(){ return loginSessQrOnce(forceNew); },
-    function(){ return loginSessQrOnce(forceNew); });
-  /* 不让失败污染后续链：把链尾换成"总是成功"的版本 */
-  loginQrChain=run.then(function(){},function(){});
-  return run;
-}
-/* 二维码有效期按 90 秒算：闲鱼的码大概两分钟过期，缓存太久会给出扫不了的死码。
-   forceNew=true（用户点「换一张码」）时无条件重新出码。 */
-const QR_TTL_MS=90000;
-async function loginSessQrOnce(forceNew){
-  const s=await loginSessStart();
-  if(!forceNew&&s.png&&s.pngAt&&Date.now()-s.pngAt<QR_TTL_MS){
-    s.lastHit=Date.now();
-    return s.png;
-  }
-  const url="https://passport.goofish.com/mini_login.htm?lang=zh_cn&appName=xianyu&appEntrance=web"
-    +"&styleType=vertical&bizParams=&notLoadSsoView=false&notKeepLogin=false&isMobile=false&rnd="+Date.now();
-  await s.page.goto(url,{waitUntil:"domcontentloaded",timeout:60000});
-  let box=null;
-  for(let i=0;i<22&&!box;i++){
-    await sleep(600);
-    box=await s.page.evaluate(function(){
-      const cs=[];
-      document.querySelectorAll("canvas").forEach(function(e){
-        const r=e.getBoundingClientRect();
-        if(r.width>=100&&r.width<=260&&Math.abs(r.width-r.height)<40){
-          cs.push({x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height)});
-        }
-      });
-      return cs[0]||null;
-    }).catch(function(){ return null; });
-  }
-  if(!box) throw new Error("登录二维码没渲染出来（passport 页可能被风控拦了），请改用浏览器窗口登录");
-  const png=await s.page.screenshot({clip:{x:box.x,y:box.y,width:box.w,height:box.h}});
-  s.at=Date.now();
-  s.lastHit=Date.now();
-  s.png=png;
-  s.pngAt=Date.now();
-  return png;
-}
-
-/* 扫码完成后：把登录页的 cookie 落到 cookies.json，并注入正在跑的浏览器。
-   不用重启 —— addCookies 之后 monitor 自己就是登录态了。 */
-async function loginSessFinish(){
-  const s=loginSess; if(!s||!s.ctx) return {ok:false,err:"没有登录会话"};
-  /* 面板每 2.5s 轮询一次，可能两三个请求同时在飞。不收口的话会重复注入 + 重复 close。 */
-  if(s.finishing) return {ok:false,err:"正在收尾"};
-  let cs;
-  try{ cs=await s.ctx.cookies(); }catch(e){ return {ok:false,err:"读登录 cookie 失败: "+e.message}; }
-  const unb=(cs.find(function(c){return c.name==="unb";})||{}).value||null;
-  /* 必须跟"打开二维码时"的基线比。login-profile 是持久化的，可能残留上次登录的 unb ——
-     只判"有没有 unb"会让用户一点开二维码就立刻显示"扫码成功"（假成功）。 */
-  if(!unb||unb===s.baseUnb) return {ok:false,err:"还没扫到"};
-  s.finishing=true;
-  try{ atomicWriteFileSync(COOKIEF,JSON.stringify(cs,null,1)); }catch(e){}
-  let injected=0;
-  if(ctx){
-    try{
-      await ctx.addCookies(cs.map(function(c){
-        return {name:c.name,value:c.value,domain:c.domain,path:c.path||"/",
-          expires:(typeof c.expires==="number"?c.expires:-1),
-          httpOnly:!!c.httpOnly,secure:!!c.secure,sameSite:c.sameSite||"Lax"};
-      }));
-      injected=cs.length;
-      /* 故意【不】在这里重载 page：这时候很可能正有一轮扫描在飞，goto 会把那次请求打断成
-         "Execution context was destroyed"，白丢一轮。
-         改成挂一个标记，等下一轮开始（页面空闲）时在 ensurePage 里重载一次 ——
-         这样页面上的 baxia 风控令牌也会按新身份重新生成。 */
-      pageReloadWanted=true;
-    }catch(e){ log("扫码成功但注入当前浏览器失败: "+String(e.message).slice(0,90)+"（cookie 已存盘，重启后照样生效）"); }
-  }
-  loginSessClose();
-  loginOkAt=Date.now(); loginOkUnb=unb; loggedOut=false;   /* 重新扫码成功 → 解除退出标记，恢复正常回写 */
-  try{ await checkLogin(); }catch(e){}
-  try{ await saveCookies(); }catch(e){}
-  /* 刚登录完不该还挂在限流冷却里：清掉退避，让下一轮马上跑 */
-  throttle.until=0; throttle.level=0; throttle.reason=""; throttle.count=0;
-  nextScanAt=new Date().toISOString();
-  log("面板扫码登录成功：unb="+unb+"，已注入当前浏览器 "+injected+" 条 cookie（未重启）");
-  return {ok:true,logged:true,unb:unb,injected:injected};
-}
+let stop=false;
+/* ============================================================================
+ * 浏览器会话、Cookie、独立扫码登录、单页排队锁、搜索与详情抓取
+ * 已纯搬家拆至 src/browser.cjs（逻辑 100% 一致，纯工具独立可测）
+ * ========================================================================== */
+const { createBrowser, goofishTokenOf, goofishTokenRaw, loginDetailOf } = require("./src/browser.cjs");
+const browserMod = createBrowser({
+  chromium,
+  dataDir: DATA,
+  appKey: APPKEY,
+  ua: UA,
+  catalog: CATALOG,
+  getCfg: () => cfg,
+  getFreshInfo: () => freshInfo,
+  getThrottle: () => throttle,
+  getDescCache: () => descCache,
+  setNextScanAt: (v) => { nextScanAt = v; },
+  readJSON,
+  writeJSON,
+  atomicWriteFileSync,
+  fmtPublishAt,
+  sleep,
+  log,
+  staleRoundsToRebuild: STALE_ROUNDS_TO_REBUILD,
+  sessionRebuildMax: SESSION_REBUILD_MAX
+});
+const {
+  state: bstate,
+  COOKIEF,
+  LOGINPROF,
+  LASTREQF,
+  FILTERTREEF,
+  withPageLock,
+  restoreCookies,
+  saveCookies,
+  loginSessClose,
+  loginSessStart,
+  loginSessQr,
+  loginSessFinish,
+  closeBrowserQuiet,
+  closeBrowserFireAndForget,
+  clearBrowserCookies,
+  bringPageToFront,
+  screenshotPage,
+  hardRebuildSession,
+  ensurePage,
+  checkLogin,
+  pageLooksChallenged,
+  buildRequest,
+  filterTreeLoad,
+  filterTreeSave,
+  filterTreeStore,
+  detectShortfall,
+  detectShortfallForBaseline,
+  callSearch,
+  fetchDesc,
+  getDesc,
+  hasStaleBrowsers,
+  killByProfileAsync
+} = browserMod;
 
 /* ===== 卖家主页预览（点「看主页」在面板里核对，别误判）=====
    为什么要有：第三路信号（主页件数/简介）是自动判的，判错了就会把个人卖家误当商贩屏蔽掉。
@@ -810,224 +604,7 @@ function sellerPreviewOf(sid,name){
   };
 }
 
-/* ===== 搜索 ===== */
-/* 浏览器可见性三档（config.json 控制）：
-     · noWindow:true  （默认）—— 用 Chromium 的 --headless=new：真浏览器内核、和普通 Chrome 同一套
-        指纹（不是老 headless shell），但屏幕上没有窗口，也不占任务栏。被要求验证时会自动弹出可见窗口。
-     · noWindow:false 且 headless:false —— 可见窗口（最稳、最方便人工过验证）
-     · headless:true —— 老式无头 shell，指纹最差，不推荐
-   一旦被要求验证，VISIBLE_OVERRIDE 打开，自动重开成可见窗口，等验证过后再继续。 */
-let VISIBLE_OVERRIDE=false;
-/* 人工验证态：必须在这里提前声明（ensurePage 里要读它），
-   否则会踩 TDZ 报 "Cannot access 'manualVerify' before initialization"。 */
-let manualVerify=false, manualVerifyAt=0;
-/* 扫码登录成功后想让取数页面按新身份重载一次，但【不能当场重载】—— 那一刻可能正有一轮
-   扫描在飞，goto 会把它打断成 "Execution context was destroyed"，白丢一轮。
-   所以只挂标记，等下一轮开头（页面空闲）在 ensurePage 里执行。 */
-let pageReloadWanted=false;
-/* 【取数页面重开上限 2026-10-29】旧版 ensurePage 里是裸递归 `return ensurePage();`：
-   ctx.newPage() 连续失败（浏览器起不来 / profile 被占）时会无限自我调用。
-   隔离实测（_re_probe\recurse_probe.cjs）会抛 RangeError: Maximum call stack size exceeded。
-   上层虽然多半有 try/catch 兜着（最坏只是当轮扫描失败），但会空转 CPU，
-   日志里也只剩一堆"新开页面失败"，看不出是死循环。这里限制次数 + 退避。 */
-/* 【2026-11-05】关掉取数浏览器上下文并置空，下一轮 ensurePage 会自动重新拉起
-   （重新 launchPersistentContext + restoreCookies），baxia 会重新生成 bx-* 与 _m_h5_tk。
-   调用时机只在"一轮扫描已经结束"之后，不会打断在飞的请求。 */
-function hardRebuildSession(reason){
-  return withPageLock("rebuildSession",function(){ return __hardRebuildSessionImpl(reason); });
-}
-async function __hardRebuildSessionImpl(reason){
-  sessionRebuilds++;
-  log("♻ 连续 "+STALE_ROUNDS_TO_REBUILD+" 轮只拿到旧数据（接口最新 "+(reason||"?")+"）→ 自动重建浏览器会话（第 "+sessionRebuilds+"/"+SESSION_REBUILD_MAX+" 次）");
-  log("   → 不动登录、不动筛选，只是让浏览器重新拉一次登录态和风控令牌");
-  try{ await saveCookies(); }catch(e){}
-  try{ await ctx.close(); }catch(e){}
-  ctx=null; page=null;
-  staleRounds=0;
-  await sleep(2000);
-  try{ await ensurePage(); log("   → 浏览器已重开，下一轮用新会话取数"); }catch(e){ log("   → 重开失败（下一轮自动重试）: "+String(e&&e.message||e).slice(0,80)); }
-}
-const ENSURE_PAGE_MAX_TRIES=3;
-async function ensurePage(tries){
-  /* 同上：这个常量在 IIFE（第 4474 行之后）之前就初始化了，读它是安全的；
-     但为了和另外两个清理函数保持一致的防御姿态，仍取一份局部副本。 */
-  const MAX_TRIES=Number(ENSURE_PAGE_MAX_TRIES)||3;
-  tries=Number(tries)||0;
-  /* 取数浏览器被手动关掉/崩溃时：ctx 对象还在，但已经断开 —— 每轮都会报
-     "browserContext.newPage: Target page, context or browser has been closed"。
-     所以要主动探测连接是否还活着，断了就自动重新拉起（并还原登录 cookie）。 */
-  if(ctx){
-    let dead=false;
-    try{ if(typeof ctx.isConnected==="function"&&!ctx.isConnected()) dead=true; }catch(e){ dead=true; }
-    if(!dead){ try{ ctx.pages(); }catch(e){ dead=true; } }
-    if(dead){
-      log("取数浏览器已关闭或断开 → 自动重新打开（并还原登录 cookie）");
-      try{ await ctx.close(); }catch(e){}
-      ctx=null; page=null;
-    }
-  }
-  if(!ctx){
-    const headed=cfg.headless!==true;
-    /* noWindow 默认开：--headless=new 不弹窗，但仍是完整 Chromium（GPU/字体/JS 定时器都正常），
-       比老 headless shell 的指纹好得多，也不会像"最小化窗口"那样被系统节流。 */
-    const noWindow=(cfg.noWindow!==false)&&!VISIBLE_OVERRIDE;
-    /* 【缓存瘦身】磁盘缓存封顶 256 MB，避免跑到几百 MB 不回落。Chromium 默认无上限，只按 LRU 淘汰。 */
-    const args=["--ignore-certificate-errors","--no-sandbox","--disable-blink-features=AutomationControlled",
-      "--disk-cache-size=268435456"];
-    if(headed&&noWindow) args.push("--headless=new","--window-size=1280,900");
-    else if(headed) args.push("--window-size=1280,860","--window-position=40,40");
-    ctx=await chromium.launchPersistentContext(path.join(DATA,"browser-profile"),{
-      headless:!headed,userAgent:UA,locale:"zh-CN",viewport:{width:1440,height:1000},
-      serviceWorkers:"block",args:args});
-    if(headed&&noWindow) log("浏览器模式: 无窗口（--headless=new，真浏览器内核）—— 屏幕上不会出现窗口；被要求验证时会自动改成可见窗口");
-    else if(headed) log("浏览器模式: 有头（真实 Chromium）—— 这个窗口用于取数，被要求验证时也在这个窗口里点");
-    const n=await restoreCookies();
-    if(n>0) log("已还原登录 cookie "+n+" 条");
-  }
-  if(!page||page.isClosed()){
-    try{ page=ctx.pages()[0]||await ctx.newPage(); }catch(e){
-      log("新开页面失败（"+e.message.slice(0,60)+"）→ 重新拉起浏览器");
-      try{ await ctx.close(); }catch(_){}
-      ctx=null; page=null;
-      /* 旧版这里是 `return ensurePage();` —— 无上限、无退避。
-         连试 3 次还不行就认输，把错误抛给上层（上层会记日志、当轮跳过），
-         别把整个进程拖进死循环。两次之间停 1.5 秒，给浏览器/profile 句柄留释放时间。 */
-      if(tries+1>=MAX_TRIES){
-        throw new Error("重新拉起浏览器连续失败 "+MAX_TRIES+" 次，本轮放弃（下次扫描会再试）："+String(e.message||e).slice(0,120));
-      }
-      await sleep(1500);
-      return ensurePage(tries+1);
-    }
-    page.setDefaultTimeout(60000);
-  }
-  /* 人工验证期间绝对不能 goto：重载会把用户正在拖的滑块 / 正在点的验证页直接刷掉，
-     baxia 就会一直报"验证失败"，用户永远过不去。这里只在"不在验证态"时才导航首页。 */
-  if(!manualVerify&&pageReloadWanted){
-    pageReloadWanted=false;
-    try{
-      await page.goto("https://www.goofish.com/",{waitUntil:"domcontentloaded",timeout:60000});
-      await sleep(2000);
-      log("扫码登录后：取数页面已按新身份重载（baxia 令牌重新生成）");
-    }catch(e){}
-  }
-  if(!manualVerify&&!/goofish\.com/.test(page.url()||"")){
-    await page.goto("https://www.goofish.com/",{waitUntil:"domcontentloaded",timeout:60000});
-    await sleep(3000);
-  }
-  if(!manualVerify) await checkLogin();
-  return page;
-}
-
-/* 登录体检
-   【2026-11-04 重写 —— 旧判据是错的，这是"商品一直停在 6 小时前"的真正原因】
-   旧判据：LOGIN_MARKS=["havana_lgc2_77","_hvn_lgc_","csg","aui","cnaui"]，
-           unb 在 且 命中 >=2 个就算登录正常。
-   实测（同一账号、登录前与登录后各查一次 cookie）：
-     · havana_lgc2_77 / _hvn_lgc_  【登录前后都不存在】，根本不是这个账号的登录凭证；
-     · csg / aui / cnaui 是长效 cookie（过期时间到 2027 年），关浏览器也不会掉；
-   ⇒ 只要 unb 在，就恒判"3/5 通过"，日志一直打"登录态正常"，
-     而接口实际返回 FAIL_SYS_SESSION_EXPIRED::Session过期，
-     平台按【游客】返回约 6 小时前的旧数据。用户看到的就是"最新商品停在 6 点"。
-   真正的登录凭证（重新扫码后才出现，且能把最新货从 6 小时前立刻变回 13 分钟前）：
-     · sgcookie  淘宝登录主凭证，122 字符，有效期约 1 年
-     · tfstk     风控令牌串，453 字符
-     · unb       用户 id
-   所以现在：三样齐全才算登录正常；缺任一样 = 登录已失效 = 抓到的一定是旧数据。
-   cookie2 / _tb_token_ 是会话级，刚开浏览器时短暂缺失属正常，单独给 warn 不给 bad。 */
-const LOGIN_MARKS=["sgcookie","tfstk","unb"];
-const SESSION_COOKIES=["cookie2","_tb_token_","havana_lgc2_77","_hvn_lgc_"];
-let lastLoginWarn=0;
-/* 面板顶部那个"常驻登录状态"徽标要用的细节：昵称、unb 还剩几天、签名 token 还剩几小时。
-   纯读取，不改变任何抓取/筛选行为 —— 只是把 cookie 里本来就有的事实透给面板。
-   unb 是决定"闲鱼认不认你是本人"的那个 cookie，实测只有 3 天寿命，
-   所以面板上必须能看到它还剩多久，否则用户只能等到抓不到货了才发现。 */
-function loginDetailOf(all){
-  const pick=function(n){ return (all||[]).find(function(x){ return x.name===n; })||null; };
-  const daysOf=function(c){
-    if(!c) return null;
-    const e=Number(c.expires);
-    if(!isFinite(e)||e<=0) return null;        /* -1 = 会话级 cookie，关浏览器才丢，不算到期 */
-    return Math.max(0,Math.round((e*1000-Date.now())/8640000)/10);
-  };
-  const hoursOf=function(c){
-    if(!c) return null;
-    const e=Number(c.expires);
-    if(!isFinite(e)||e<=0) return null;
-    return Math.max(0,Math.round((e*1000-Date.now())/360000)/10);
-  };
-  let nick="";
-  const tk=pick("tracknick");
-  if(tk) nick=String(tk.value||"");
-  /* tracknick 是那种 tb597491489 的淘宝号，没什么辨识度；
-     优先用 sdkSilent 里的 loginId（形如 t**9，是闲鱼自己展示给用户看的那个）。
-     该 cookie 的值是 base64 的 JSON（实测 eyJoaWQ... → {"hid":...,"loginId":"t**9",...}），
-     不是 URL 编码，所以先按 base64 解；解不出来再退回 decodeURIComponent 兜一次。 */
-  const sd=pick("last_u_xianyu_xianyu_sdkSilent")||pick("last_u_xianyu_web");
-  if(sd){
-    const raw=String(sd.value||"");
-    const tryParse=function(s){ try{ const j=JSON.parse(s); return (j&&j.loginId)?String(j.loginId):""; }catch(e){ return ""; } };
-    let got=tryParse(raw);
-    if(!got){ try{ got=tryParse(Buffer.from(raw,"base64").toString("utf8")); }catch(e){} }
-    if(!got){ try{ got=tryParse(decodeURIComponent(raw)); }catch(e){} }
-    if(got) nick=got;
-  }
-  return {
-    nick:nick,
-    unbDays:daysOf(pick("unb")),
-    tokenHours:hoursOf(pick("_m_h5_tk")),
-    havanaDays:daysOf(pick("havana_lgc2_77")),
-    /* 【2026-11-04】sgcookie 才是真正的登录主凭证，面板该看它的剩余寿命 */
-    sgcookieDays:daysOf(pick("sgcookie")),
-    tfstkDays:daysOf(pick("tfstk")),
-    sessionCookies:(all||[]).filter(function(c){ return !(Number(c.expires)>0); }).length,
-    total:(all||[]).length,
-    at:new Date().toISOString()
-  };
-}
-async function checkLogin(){
-  try{
-    const all=await ctx.cookies();
-    const have=new Set(all.map(function(c){return c.name;}));
-    const pick=function(n){ return (all.find(function(c){return c.name===n;})||{}).value||null; };
-    const unb=pick("unb"), sg=pick("sgcookie"), tf=pick("tfstk");
-    const strong=LOGIN_MARKS.filter(function(k){return have.has(k);});
-    const sess=SESSION_COOKIES.filter(function(k){return have.has(k);});
-    freshInfo.loginUnb=unb;
-    freshInfo.loginStrong=strong.length;
-    freshInfo.loginMarks=strong;
-    freshInfo.loginSessMarks=sess.length;
-    /* 三档：
-         ok   = sgcookie + tfstk + unb 三样齐全，且会话级 cookie 也在（真登录）
-         warn = 三样齐全但会话级 cookie 暂时没有（刚开浏览器的一小会儿，会自己长回来）
-         bad  = 缺 sgcookie 或 tfstk ⇒ 平台按游客给数据，抓到的必然是旧的
-       判据只看 cookie 在不在，不额外发请求，所以可以每轮都调，零风控成本。 */
-    const hasMain=!!(sg&&tf&&unb);
-    let level="bad", why="";
-    if(hasMain){
-      level="ok";
-      if(!sess.length){ level="warn"; why="会话级 cookie（cookie2/_tb_token_）暂时缺失，刚开浏览器时常见，通常下一轮自动补全"; }
-    }else{
-      why="缺少登录凭证："+[sg?null:"sgcookie",tf?null:"tfstk",unb?null:"unb"].filter(Boolean).join(" / ");
-    }
-    freshInfo.loginLevel=level;
-    freshInfo.loginWhy=why;
-    freshInfo.loginBad=(level==="bad");
-    freshInfo.login=loginDetailOf(all);
-    if(level==="ok"){
-      if(freshInfo._logged!==true){ freshInfo._logged=true; log("登录态正常：unb="+unb+"（sgcookie+tfstk 齐全）"); }
-    }else if(level==="warn"){
-      if(Date.now()-lastLoginWarn>600000){
-        lastLoginWarn=Date.now();
-        log("提示："+why+"。这不影响抓取，通常下一轮自动恢复。");
-      }
-    }else if(Date.now()-lastLoginWarn>600000){
-      lastLoginWarn=Date.now();
-      log("警告：登录已失效（"+why+"）。");
-      log("      平台会把你当游客，只返回约 6 小时前的旧数据 —— 面板上的商品会停在某个时间点不动。");
-      log("      → 双击【0-首次扫码登录.cmd】，或在面板点【登录 / 换号】重新扫码一次（扫完会自动存好 cookie）。");
-    }
-  }catch(e){}
-}
+/* 浏览器可见性 / ensurePage / hardRebuildSession / loginDetailOf / checkLogin 已纯搬家至 src/browser.cjs */
 
 /* 任务的地区范围文字（用于区分"范围太窄导致最新一条偏旧"和"真被风控降级"） */
 function regionLabel(task){
@@ -1124,428 +701,7 @@ function markTasksNeedDeep(){
   }
 }
 
-function buildRequest(task){
-  const sf=[];
-  /* 【v2026-10-20】publishDays 不再下发给服务端：服务端时间过滤会让召回变少，
-     且不按时间排序时还会漏掉边界商品。时间期限改由 localFilter() 本地判定。
-     这里只保留 quickFilter 和 priceRange 两个真正影响召回的服务端筛选。 */
-  const qf=(task.quickFilters||[]).filter(k=>CATALOG.quickFilters.some(x=>x.key===k));
-  if(qf.length) sf.push("quickFilter:"+qf.join(","));
-  if(task.minPrice!=null||task.maxPrice!=null) sf.push("priceRange:"+(task.minPrice??"")+","+(task.maxPrice??""));
-  /* 【cpvFilters 动态筛选 2026-11-04】官方筛选项序列化进 searchFilter。
-     格式 pid:vid,vid;pid:vid;（与 quickFilter/priceRange 同一段，末尾由下面 join 补分号）。
-     只有非空才写，否则 propValueStr 保持 {}，页面走默认。 */
-  if(task.cpvFilters && typeof task.cpvFilters==="object" && !Array.isArray(task.cpvFilters)){
-    const cpv=[];
-    Object.keys(task.cpvFilters).forEach(function(pid){
-      const vids=(Array.isArray(task.cpvFilters[pid])?task.cpvFilters[pid]:[]).map(function(v){return String(v);}).filter(Boolean);
-      if(vids.length) cpv.push(String(pid)+":"+vids.join(","));
-    });
-    if(cpv.length) sf.push(cpv.join(";"));
-  }
-  /* 排序两层优先级，对应官网两个控件：
-       ① 价格排序（官网「价格」下拉）最高，选了就按价格
-       ② 其余一律 sortField=create/desc（= 官网「新发布 → 最新」），保证第 1 页永远是最新上架
-
-     【v2026-10-20 修正】以前 pd>0 时会把排序清空改走「综合」，而且还要额外带 publishDays:N。
-     这条路对监控是错的，实测两个后果：
-       · 综合不按时间排 → 轮询只看第 1 页时，新上架的货不在第 1 页，直接漏单；
-       · 服务端时间过滤会顺手裁掉边界商品（发布时间 23h59m 的也会被算进"1天内"以外的分支），召回变少。
-     所以「发布时间」这个筛选不再交给服务端：API 永远按最新倒序拉全，时间期限在本地
-     localFilter() 里按 publishTimeAdjusted 判（见下方 days 分支），这样既不漏单又真的限了期。 */
-  let sort=CATALOG.sorts.find(s=>s.key===(task.sort||"default"))||CATALOG.sorts[0];
-  const ps=CATALOG.priceSorts.find(s=>s.key===(task.priceSort||""))||CATALOG.priceSorts[0];
-  if(ps.sortField) sort=ps;
-  else if(!sort.sortField) sort={key:"create",label:"最新",sortField:"create",sortValue:"desc"};
-  const div={};
-  if(task.province) div.province=task.province;
-  if(task.city) div.city=task.city;
-  if(task.area) div.area=task.area;
-  /* 地区参数也照官网原样：官网（2026-10-17 抓包，区域=广西/桂林）只发三个键
-       {"divisionList":[{"province":"广西","city":"桂林"}],"excludeMultiPlacesSellers":"0","extraDivision":""}
-     空的 area 不写进去；不再额外塞 userPositionJsonp / userLocations / customDistances / mode
-     —— 多带字段会让服务端走"按地址+距离"的另一条分支，召回和官网对不上。 */
-  const extraFilter=(task.province||task.city||task.area)
-    ? JSON.stringify({divisionList:[div],excludeMultiPlacesSellers:"0",extraDivision:""})
-    : "{}";
-  return {
-    pageNumber:1, keyword:task.keyword||"",
-    fromFilter: !!(sf.length||sort.sortField||task.province||task.city||task.area),
-    rowsPerPage:Math.min(30,Math.max(5,task.rowsPerPage||30)),
-    sortValue:sort.sortValue, sortField:sort.sortField,
-    customDistance:"", gps:"",
-    propValueStr: sf.length?{searchFilter:sf.join(";")+";"}:{},
-    customGps:"", searchReqFromPage:"pcSearch",
-    extraFilterValue:extraFilter, userPositionJson:"{}"
-  };
-}
-
-/* 最近一次搜索请求的"参数 + 服务端自报数据量"，用于诊断"为什么拿到的比官方少"。
-   官方响应里 resultInfo 会带 numFound / hasNextPage 之类的总量信息，
-   把请求参数和这些总量一起落盘（data\last-request.json），就能直接和官方页面逐项对照。
-   另外每个筛选条件下的条数也留一份历史，便于发现"同一条件忽然变少"（限流少返）。 */
-const LASTREQF=path.join(DATA,"last-request.json");
-let lastSearchMeta={};
-/* 每页的最新元数据（callSearch 每次都会刷新）。
-   基线续翻时按页判"少返"要用它 —— lastSearchMeta 只保留第 1 页那份，判不到第 4-25 页。 */
-let pageMeta={};
-
-/* 【cpvFilters 动态筛选 2026-11-04】搜索时把官方下发的筛选项 tabList 按关键词缓存，
-   面板要渲染「这个关键词有哪些筛选项」时直接读缓存，零额外请求。 */
-let filterTreeCache={};
-/* 【筛选项缓存落盘 2026-11-04】以前它只在内存里，monitor 一重启就空了 ——
-   面板刷新时 /__scan/filtercache 拿不到树，界面上就显示「筛选项还没取到」，
-   而 config 里其实还存着 cpvFilters，用户一点保存就把它们清空了。
-   落盘后重启也能把已保存的筛选项原样画出来。 */
-const FILTERTREEF=path.join(DATA,"filter-tree-cache.json");
-let filterTreeLoaded=false;
-function filterTreeLoad(){
-  if(filterTreeLoaded) return;
-  filterTreeLoaded=true;
-  try{
-    const o=readJSON(FILTERTREEF,null);
-    if(o&&typeof o==="object") filterTreeCache=o;
-  }catch(e){}
-}
-function filterTreeSave(){
-  try{ writeJSON(FILTERTREEF,filterTreeCache); }catch(e){}
-}
-/* 【缓存上限 2026-11-04】原来只增不减：用户每改一次关键词就多一条，改一百次就一百条。
-   每条是一个完整 tabList（几十个 pid/vid），实测单个关键词 4~6 KB。不封顶的话
-   长期运行会缓慢吃内存。50 条关键词够用了（真的翻回第 51 个旧词时最多再拉一次）。 */
-const FILTERTREE_CACHE_MAX=50;
-function filterTreeStore(key,groups){
-  try{
-    filterTreeCache[key]=groups;
-    const keys=Object.keys(filterTreeCache);
-    if(keys.length>FILTERTREE_CACHE_MAX){
-      /* 按插入顺序淘汰最老的（JS 对象字符串键保持插入顺序） */
-      const drop=keys.slice(0,keys.length-FILTERTREE_CACHE_MAX);
-      drop.forEach(function(k){ delete filterTreeCache[k]; });
-    }
-    filterTreeSave();
-  }catch(e){}
-}
-
-/* 少返判定：本页要 30 条却只回很少（且服务端自报总量更大）→ 多半是被限流少返，不是"没货" */
-function detectShortfall(){
-  const m=lastSearchMeta||{};
-  if(m.rows==null||!m.requested) return null;
-  /* 修 bug：这里以前读 m.numFound / m.totalCount，但 callSearch 写进 meta 的键名是 declared
-     （见 callSearch 里的 declared: ... 那一行），两个键在 meta 里根本不存在
-     → declared 恒为 null → 本函数恒返回 null → 下面 954 行的"疑似被限流少返"日志从来没打印过，
-       面板上也永远看不到"服务端自报 N 条只取到 M 条"的诊断。
-     data\last-request.json 40 条历史实测：全部只有 "declared" 键，没有 numFound/totalCount。 */
-  const declared=(m.declared!=null?Number(m.declared):null);
-  if(m.rows>=m.requested) return null;            /* 满页 = 正常 */
-  if(declared!=null&&declared>m.rows) return {declared:declared,got:m.rows};
-  return null;
-}
-
-/* 基线专用少返判定（给"基线是否走完"用，不能直接用 detectShortfall）。
-   原因：detectShortfall 读的是 lastSearchMeta，也就是【最后一页】的元数据，
-   而基线的最后一页本来就可能不满页（这个条件就是这么多货），
-   拿它判"没走完"会让基线永远走不完 —— 每轮都从头再翻一次，等于自残。
-   正确判据：本轮所有页里，出现"某页该 30 条却明显只回几条，且服务端自报总量大于已取条数"才算少返。
-   ⚠ 两处实测踩出来的坑，都必须排除：
-      ① 空页：空页 = 真的到底了（hasNextPage 已 false 或平台就这么多货），不是少返；
-      ② 差一两条的页：第 12 页实测回 29 条（30 里少 1 条），这是平台分页边界的正常抖动，
-         不是限流。旧判据 `rows<requested` 会把它当少返，于是货不足 50 页的条件永远走不完、
-         每轮从头续翻。真正的限流少返是"要 30 只给 5-10 条"那种量级，
-         所以这里用"少于一半"作阈值。 */
-function detectShortfallForBaseline(pageMetas,gotTotal){
-  const arr=pageMetas||[];
-  for(let i=0;i<arr.length;i++){
-    const m=arr[i]||{};
-    if(m.rows==null||!m.requested) continue;
-    if(m.rows===0) continue;                     /* 空页 = 到底了，不是少返 */
-    if(m.hasNextPage===false) continue;          /* 平台自己说没有下一页了 */
-    /* 同 detectShortfall：meta 里的键名是 declared，不是 numFound/totalCount。 */
-    const declared=(m.declared!=null?Number(m.declared):null);
-    if(declared==null) continue;
-    const half=Math.max(1,Math.floor(m.requested/2));
-    if(m.rows<half&&declared>gotTotal) return {declared:declared,got:m.rows,page:i+1};
-  }
-  return null;
-}
-
-/* 搜索：拦截页面自身请求 -> 替换参数并重算签名 -> 由页面发出（复用其风控令牌） */
-async function callSearch(task,pageNo){
-  pageNo=pageNo||1;
-  const p=await ensurePage();
-  const searchUrl="https://www.goofish.com/search?q="+encodeURIComponent(task.keyword||"")+"&__pg="+pageNo;
-  const wanted=JSON.stringify(buildRequest(task));
-
-  const raw=await new Promise(function(resolve,reject){
-    let settled=false;
-    const cleanup=function(){
-      try{ p.off("response",onResp); }catch(e){}
-      try{ p.unroute("**/*idlemtopsearch*",onRoute); }catch(e){}
-      try{ if(typeof __cst!=="undefined"&&__cst) clearTimeout(__cst); }catch(e){}
-    };
-    const finish=function(fn,arg){ if(settled) return; settled=true; cleanup(); fn(arg); };
-
-    const onRoute=async function(route){
-      const r=route.request();
-      try{
-        const u=new URL(r.url());
-        const pd=r.postData()||"";
-        const m=/data=([^&]*)/.exec(pd);
-        if(m && u.pathname.indexOf("idlemtopsearch.pc.search/1.0")>=0){
-          const obj=JSON.parse(decodeURIComponent(m[1]));
-          {
-            obj.pageNumber=pageNo;
-            const mine=JSON.parse(wanted);
-            ["fromFilter","sortField","sortValue","propValueStr","extraFilterValue","rowsPerPage"].forEach(function(k){
-              if(mine[k]!==undefined) obj[k]=mine[k];
-            });
-            const nd=JSON.stringify(obj);
-            const t=u.searchParams.get("t");
-            const cs=await ctx.cookies();
-            /* 【修 BUG-Q】按域取 goofish 的 token，别再 find() 抓第一个（会抓到 taobao 那份） */
-            const token=goofishTokenOf(cs);
-            if(token&&t) u.searchParams.set("sign",md5(token+"&"+t+"&"+APPKEY+"&"+nd));
-            /* 关键：原始 postData 除 data= 外还带风控令牌（bx-ua / bx-umidtoken / bx-et 等，
-               由页面 baxia SDK 动态生成）。只替换 data= 那一段、其余原样保留；
-               一旦把这些令牌丢掉，风控会把请求当成脚本，返回"延迟约 6 小时"的降级数据。 */
-            const segs=String(pd||"").split("&");
-            let hit=false;
-            const keep=segs.map(function(sg){
-              if(sg.slice(0,5)==="data="){ hit=true; return "data="+encodeURIComponent(nd); }
-              return sg;
-            });
-            if(!hit) keep.unshift("data="+encodeURIComponent(nd));
-            const newPd=keep.join("&");
-            const bxNames=keep.filter(function(sg){ return /^bx[-_]/.test(sg); }).map(function(sg){ return sg.split("=")[0]; });
-            if(!bxNames.length) log("警告：原始请求不含 bx-* 风控令牌，返回结果可能被风控降级");
-            return route.continue({url:u.toString(),postData:newPd});
-          }
-        }
-      }catch(e){}
-      return route.continue();
-    };
-
-    const onResp=async function(r){
-      if(r.url().indexOf("idlemtopsearch.pc.search/1.0")<0) return;
-      let body=""; try{ body=await r.text(); }catch(e){ return; }
-      finish(resolve,body);
-    };
-
-    p.route("**/*idlemtopsearch*",onRoute).then(function(){
-      p.on("response",onResp);
-      p.goto(searchUrl,{waitUntil:"domcontentloaded",timeout:20000}).catch(function(e){
-        finish(reject,new Error("打开搜索页失败: "+e.message));
-      });
-    }).catch(function(e){ finish(reject,new Error("注册拦截失败: "+e.message)); });
-
-    /* 【修 BUG-C：goto 的 45s 超时是永远走不到的死代码，且整体计时器比 goto 短】
-       原来：p.goto(...,{timeout:45000}) 与 setTimeout(...,30000) 并存。
-       30000 先触发 → finish(reject) → cleanup() 把路由和 response 监听都拆了，
-       可页面还在加载；等 45s goto 真的超时，catch 里那句"打开搜索页失败"
-       已经因为 settled=true 被 finish 直接丢弃 —— 日志里永远只有"搜索超时（30秒）"，
-       看不出到底是"页面打不开"还是"接口没回包"，排查时容易误判成风控。
-       现在：goto 超时收到 20s（小于总计时器），总超时 35s，并且 finish 时清掉计时器，
-       避免每次搜索都留一个 30s 定时器在跑。 */
-    const __cst=setTimeout(function(){ finish(reject,new Error("搜索超时（35秒，接口未回包）")); },35000);
-    if(__cst.unref) __cst.unref();
-  });
-
-  let j; try{ j=JSON.parse(raw); }catch(e){ throw new Error("响应非JSON: "+String(raw).slice(0,80)); }
-  const ret=(j.ret||[]).join("|");
-  if(!/SUCCESS/.test(ret)) throw new Error("接口返回: "+ret.slice(0,120));
-  const off=(cfg.publishTimeOffsetHours||0)*3600000;
-  const items=[];
-  for(const it of ((j.data&&j.data.resultList)||[])){
-    const m=(it.data&&it.data.item&&it.data.item.main)||{}, ex=m.exContent||{}, a=(m.clickParam&&m.clickParam.args)||{};
-    const id=String(ex.itemId||a.item_id||"");
-    if(!id) continue;
-    const pt=Number(a.publishTime||0);
-    let credit="", relTime="";
-    try{
-      const ft=ex.fishTags;
-      if(ft&&typeof ft==="object"){
-        Object.keys(ft).forEach(function(g){
-          const tl=ft[g]&&ft[g].tagList;
-          if(!Array.isArray(tl)) return;
-          tl.forEach(function(x){
-            const c=x&&x.data&&x.data.content;
-            if(!c) return;
-            const mm=/卖家信用(极好|优秀|良好|一般)/.exec(c);
-            if(mm) credit=mm[1];
-            if(/(分钟|小时|天)前发布|刚刚发布/.test(c)) relTime=c;
-          });
-        });
-      }
-    }catch(e){}
-    /* 平台属性标签（卖家填的真实属性，与手机筛选同源） */
-    let tags=[];
-    try{
-      const su=JSON.parse(a.serviceUtParams||"[]");
-      su.forEach(function(x){
-        const c=x&&x.args&&x.args.content;
-        if(c&&String(c).length<30) tags.push(String(c));
-      });
-    }catch(e){}
-    /* 卖家稳定 ID + 店铺评价：给"自动识别商贩"用。
-       seller_id 在原始响应里有两处（exContent.jump2XianYuHao.clickParam.args 和 main.clickParam.args），
-       实测 30/30 全覆盖、24 字符 base64、与昵称 1:1 无冲突。
-       「同一昵称对应多个 seller_id」= 0，所以用它当键比用昵称可靠
-       （昵称会空：本次样本里 3/30 为空，库里 864 条里有 28 条空）。 */
-    let sid="";
-    try{
-      const jh=(ex.jump2XianYuHao&&ex.jump2XianYuHao.clickParam&&ex.jump2XianYuHao.clickParam.args)||{};
-      sid=String(jh.seller_id||a.seller_id||"");
-    }catch(e){}
-    /* 好评率 / 评价数：商贩最直接的信号（例：616条评价/好评率40%）
-       这两个值只在"闲鱼小店/鱼小铺"标签里出现，个人卖家一般是 0条评价/好评率0%
-       —— 注意这两个 0 是「没有这个标签」的哨兵值，不是「0 条真实评价 / 0% 真实好评」。
-       实测 700 条里 602 条 rate=0%、599 条 deals=0，全被前端渲染成"0%好评"，
-       等于把「没数据」显示成「差评」，会误导判断。所以 deals=0 时直接把 rate 置空，
-       前端拿不到自然就不显示（前端也做了同样的兜底，老数据照样不显示）。 */
-    let sellerRate="",sellerDeals=0;
-    try{
-      const tl=(ex.userFishShopLabel&&ex.userFishShopLabel.tagList)||[];
-      for(const x of tl){
-        const c=x&&x.data&&x.data.content;
-        if(!c) continue;
-        const m1=/(\d+(?:\.\d+)?)\s*条评价/.exec(c); if(m1) sellerDeals=Number(m1[1]);
-        const m2=/好评率\s*(\d+(?:\.\d+)?)%/.exec(c); if(m2) sellerRate=m2[1]+"%";
-      }
-    }catch(e){}
-    if(!sellerDeals) sellerRate="";
-    /* priceText 对哨兵值特殊处理：显示"价格面议"而不是 ¥99999999 */
-    const _p=a.price, _sent=(_p!=null&&Number(_p)>=1000000);
-    items.push({itemId:id,task:task.name,keyword:task.keyword,credit:credit,relTime:relTime,tags:tags,
-      title:String(ex.title||"").replace(/\s+/g," ").trim(),
-      price:Number(_p),priceText:_sent?"价格面议":("¥"+(_p==null?"":_p)),
-      area:ex.area||"",seller:ex.userNickName||"",
-      sellerId:sid,sellerRate:sellerRate,sellerDeals:sellerDeals,
-      publishTime:pt,publishTimeAdjusted:pt?pt+off:0,
-      publishAt:pt?fmtPublishAt(pt+off):"",
-      ageMinutes:pt?Math.round((Date.now()-(pt+off))/60000):null,
-      pic:(ex.picUrl||"").replace(/^http:/,"https:"),
-      url:"https://www.goofish.com/item?id="+id,
-      foundAt:new Date().toISOString()});
-  }
-  /* 记录"本次请求参数 ↔ 服务端返回量"，用于和官方页面逐项对照 & 发现限流少返。
-     pageMeta 每页都更新（基线续翻要按页判少返，只留第 1 页那份是不够的）；
-     落盘 last-request.json 仍然只记第 1 页，避免每轮刷 25 条历史。
-     修 bug：旧版 pageMeta 只在 pageNo===1 时赋值，导致基线的 pageMetas 全是第 1 页的重复快照，
-     detectShortfallForBaseline 里"第 N 页少返"永远只能测到第 1 页。 */
-  try{
-    const wantObj=JSON.parse(wanted);
-    const ri=(j.data&&j.data.resultInfo)||{};
-    const rf=ri.searchResControlFields||{};
-    const declared=(rf.numFound!=null?Number(rf.numFound):(ri.numFound!=null?Number(ri.numFound):(ri.totalCount!=null?Number(ri.totalCount):null)));
-    const meta={at:new Date().toISOString(),task:task.name,pageNo:pageNo,keyword:task.keyword,
-      params:wantObj,requested:Number(wantObj.rowsPerPage||0),rows:items.length,
-      declared:(isFinite(declared)?declared:null),
-      hasNextPage:(ri.hasNextPage==null?null:!!ri.hasNextPage),
-      resultInfoKeys:Object.keys(ri).slice(0,18),
-      rawListLen:((j.data&&j.data.resultList)||[]).length};
-    pageMeta=meta;                 /* 每页都刷新，供基线少返判定使用 */
-    if(pageNo===1){
-      lastSearchMeta=meta;
-      /* 缓存官方筛选项（按关键词） */
-      try{
-        const cpv=(ri.sqiControlFields&&ri.sqiControlFields.cpvNavigatorDo&&ri.sqiControlFields.cpvNavigatorDo.tabList)||[];
-        if(cpv.length){
-          filterTreeStore(String(task.keyword||"").toLowerCase(), cpv.map(function(g){
-            return {pid:String(g.pid||""), pname:g.pname||"", values:(g.pvTermList||[]).map(function(x){
-              return {vid:String(x.vid!=null?x.vid:""), label:x.vname||String(x.vid||"")};
-            })};
-          }));
-        }
-      }catch(e){}
-      let hist=readJSON(LASTREQF,[]); if(!Array.isArray(hist)) hist=[];
-      hist.push(meta); writeJSON(LASTREQF,hist.slice(-40));
-      const sf=detectShortfall();
-      if(sf) log("注意：第1页只要到 "+sf.got+" 条，服务端却自报有 "+sf.declared+" 条 —— 疑似被限流少返（不是没货）");
-    }
-  }catch(e){}
-  return items;
-}
-
-/* 本地二次筛选（storageWritten / matchStorage / brandFromKeyword / hasAnyKeyword / tagBrand / tagStorage / deviceTitle / localFilter）
-   已纯搬家至 src/filter.cjs，顶部已解构引入。 */
-
-/* ===== 读取商品详情文案（拦截页面自身请求，约 0.7~1.3 秒） ===== */
-async function fetchDesc(itemId){
-  let p;
-  try{ p=await ensurePage(); }catch(e){ return null; }
-  let done=false, captured=null;
-  const onRoute=async(route)=>{
-    const r=route.request();
-    try{
-      const u=new URL(r.url());
-      const pd=r.postData()||"";
-      const m=/data=([^&]*)/.exec(pd);
-      if(m && !done){
-        done=true;
-        const obj=JSON.parse(decodeURIComponent(m[1]));
-        obj.itemId=String(itemId);
-        const nd=JSON.stringify(obj);
-        const t=u.searchParams.get("t");
-        const cs=await ctx.cookies();
-        /* 【修 BUG-Q】详情接口同样按域取 token（之前 find() 抓第一个会拿错 taobao 的那份） */
-        const token=goofishTokenOf(cs);
-        if(token&&t) u.searchParams.set("sign",md5(token+"&"+t+"&"+APPKEY+"&"+nd));
-        return route.continue({url:u.toString(),postData:"data="+encodeURIComponent(nd)});
-      }
-    }catch(e){}
-    return route.continue();
-  };
-  const onResp=async(r)=>{
-    if(captured) return;
-    if(r.url().indexOf("idle.pc.detail")<0) return;
-    try{
-      const t=await r.text();
-      if(t.indexOf('"desc"')<0) return;
-      const j=JSON.parse(t);
-      const it=(j.data&&j.data.itemDO)||{};
-      captured={title:it.title||"",desc:String(it.desc||"").slice(0,2000)};
-    }catch(e){}
-  };
-  try{
-    await p.route("**/*idle.pc.detail*",onRoute);
-    p.on("response",onResp);
-    try{ await p.goto("https://www.goofish.com/item?id="+itemId,{waitUntil:"commit",timeout:20000}); }catch(e){}
-    for(let i=0;i<30&&!captured;i++) await sleep(150);
-  }finally{
-    try{ await p.unroute("**/*idle.pc.detail*",onRoute); }catch(e){}
-    try{ p.off("response",onResp); }catch(e){}
-  }
-  return captured;
-}
-
-/* 取描述（优先缓存）
-   修 bug：以前"拿不到详情"时把空串 "" 写进缓存，而 descPass() 只在 d==null 时放行、
-   收到 "" 会走 indexOf 然后全不命中 → 也放行。结果是：只要某次 fetchDesc 失败
-   （首个请求不是详情接口 / 4.5s 没等到），该商品的「屏蔽内容词」就永久失效，
-   而且 hasOwnProperty 判存在即返回，永远不会重试。
-   现在改成：失败不写缓存，只在 descFail 里记次数；试满 3 次才认命写 "" 放过，
-   并且下轮还会重新试 —— 既不会无限拖慢，也不会一次失败就永久失效。 */
-const descFail={};
-async function getDesc(itemId){
-  if(Object.prototype.hasOwnProperty.call(descCache,itemId)) return descCache[itemId];
-  let d=null;
-  try{
-    const r=await fetchDesc(itemId);
-    if(r&&typeof r.desc==="string"&&r.desc.length) d=r.desc;
-  }catch(e){}
-  if(d==null){
-    descFail[itemId]=(descFail[itemId]||0)+1;
-    if(descFail[itemId]<3) return null;      /* 还没试满：这轮当"未知"，下轮重试 */
-    d="";                                     /* 试了 3 次都为空：认命，别一直拖 */
-  }
-  delete descFail[itemId];
-  if(d===""){ return null; }  /* 空描述不落缓存：下轮可重试，避免空串永久记忆 */
-  descCache[itemId]=d;
-  /* 缓存上限，超出后裁剪最旧的 */
-  const keys=Object.keys(descCache);
-  if(keys.length>4000){ keys.slice(0,keys.length-3000).forEach(function(k){ delete descCache[k]; }); }
-  return d;
-}
+/* buildRequest / filterTree* / detectShortfall* / callSearch / fetchDesc / getDesc 已纯搬家至 src/browser.cjs */
 
 /* titleBlockWordsOf / blockWordsOf / sellerBlockWordsOf 已迁至 src/filter.cjs */
 
@@ -1646,13 +802,13 @@ let sprofBusy=false, sprofFailRun=0, sprofLastAt=0;
 function sellerProfileProbe(sids){
   if(!sids||!sids.length) return Promise.resolve({ok:0,fail:0,skipped:true});
   if(sprofBusy) return Promise.resolve({ok:0,fail:0,skipped:true});
-  if(manualVerify||stop) return Promise.resolve({ok:0,fail:0,skipped:true});
+  if(bstate.manualVerify||stop) return Promise.resolve({ok:0,fail:0,skipped:true});
   return withPageLock("sellerProfile",function(){ return __sellerProfileProbeImpl(sids); });
 }
 async function __sellerProfileProbeImpl(sids){
   if(!sids||!sids.length) return {ok:0,fail:0,skipped:true};
   if(sprofBusy) return {ok:0,fail:0,skipped:true};
-  if(manualVerify||stop) return {ok:0,fail:0,skipped:true};
+  if(bstate.manualVerify||stop) return {ok:0,fail:0,skipped:true};
   sprofBusy=true;
   let ok=0,fail=0,consecFail=0;
   try{
@@ -1663,7 +819,7 @@ async function __sellerProfileProbeImpl(sids){
     }).catch(function(){ return false; });
     if(!has) return {ok:0,fail:0,skipped:true};
     for(const sid of sids){
-      if(stop||manualVerify) break;
+      if(stop||bstate.manualVerify) break;
       let r=null;
       try{
         r=await p.evaluate(async function(s){
@@ -2571,7 +1727,7 @@ async function __scanOnceImpl(opts){
       let firstPageDone=false;
       const fetchPage=async function(pg){
         const got=await callSearch(task,pg);
-        pageMetas.push(Object.assign({},pageMeta||{}));
+        pageMetas.push(Object.assign({},bstate.pageMeta||{}));
         log("   第"+pg+"页: "+got.length+" 条");
         raw=raw.concat(got);
         return got;
@@ -2829,8 +1985,8 @@ async function __scanOnceImpl(opts){
       const sf=detectShortfall();
       if(sf){ st.shortfall=sf; st.note="服务端自报 "+sf.declared+" 条，本轮只取到 "+sf.got+" 条 —— 疑似被限流少返"; }
       if(Date.now()<(throttle.until||0)){ st.throttled=true; st.note="平台限流中："+(throttle.reason||""); }
-      st.req=lastSearchMeta;
-      if(lastSearchMeta.declared!=null) st.declared=lastSearchMeta.declared;
+      st.req=bstate.lastSearchMeta;
+      if(bstate.lastSearchMeta.declared!=null) st.declared=bstate.lastSearchMeta.declared;
       TASK_STATUS[st.name]=st;
       /* 【2026-11-04】基线期合并自动屏蔽卖家日志：翻历史页时逐条打会刷屏。 */
       setSellerBlockSilent(!!(needDeep||seedPendingHas(task.name)));
@@ -3048,8 +2204,7 @@ async function __scanOnceImpl(opts){
       /* 浏览器被关掉/崩溃：立刻作废 ctx/page，下一轮自动重新拉起，不算 token 失败 */
       if(/has been closed|Target closed|Browser closed|Target page, context or browser|Protocol error/i.test(msg)){
         log("      → 取数浏览器已断开，下一轮会自动重新打开（无需操作）");
-        try{ await ctx.close(); }catch(_){}
-        ctx=null; page=null; tokenFail=0;
+        await closeBrowserQuiet(); tokenFail=0;
         continue;
       }
       /* 【BUG-R】FAIL_SYS_ILLEGAL_ACCESS 必须从「限流」里拆出来，单独当签名错误处理。
@@ -3095,10 +2250,10 @@ async function __scanOnceImpl(opts){
         if(throttle.count===1) log("      → 常见原因：请求太频 / 同一账号同时开了两个监控 / 刚做过大量筛选。等它自己恢复即可。");
         /* 把窗口显示出来 + 存一张现场截图：平台要求验证时，用户要在这个窗口里点一下 */
         try{
-          if(page&&!page.isClosed()){
-            await page.bringToFront().catch(()=>{});
+          if(bstate.page&&!bstate.page.isClosed()){
+            await bringPageToFront();
             const shot=path.join(DATA,"punish-last.png");
-            await page.screenshot({path:shot,fullPage:false}).catch(()=>{});
+            await screenshotPage(shot);
             log("      → 浏览器窗口已切到前台，现场截图: data\\punish-last.png");
           }
         }catch(_){}
@@ -3106,26 +2261,25 @@ async function __scanOnceImpl(opts){
         /* 页面真的弹出验证（滑块/点选）时：立刻进入"人工验证等待"，此后完全不碰这个页面 ——
            不停刷新/重新搜索会把用户正在做的验证直接打断，baxia 就会一直报"验证失败"。 */
         if(await pageLooksChallenged()){
-          manualVerify=true; manualVerifyAt=Date.now();
+          bstate.manualVerify=true; bstate.manualVerifyAt=Date.now();
           throttle.until=Date.now()+900000;   /* 人工验证期间再兜底静默 15 分钟 */
           /* 无窗口模式下没法人工过验证 → 立刻切成可见窗口，并保留当前页面状态（cookie 会自动存/还原），
              让用户能在屏幕上点滑块/点选。验证完成、页面恢复正常后自动收回去。 */
-          if(cfg.headless!==true&&cfg.noWindow!==false&&!VISIBLE_OVERRIDE){
-            VISIBLE_OVERRIDE=true;
+          if(cfg.headless!==true&&cfg.noWindow!==false&&!bstate.VISIBLE_OVERRIDE){
+            bstate.VISIBLE_OVERRIDE=true;
             log("      → 当前是无窗口模式，弹了验证页：正在切换成【可见窗口】，请稍等几秒并在屏幕上完成验证。");
             try{ await saveCookies(); }catch(e){}
-            try{ await ctx.close(); }catch(e){}
-            ctx=null; page=null;
+            await closeBrowserQuiet();
             /* 重开成可见窗口后【不再立刻发请求】：立刻请求 = 立刻又触发限流，
                验证页会被刷掉，用户根本来不及点。所以这里只负责把窗口摆出来（goto 首页），
                真正等待由主循环的 manualVerify 分支负责（每 60s 检查，最多 120s 一轮）。 */
             try{
               await ensurePage();
-              if(page&&!page.isClosed()){ await page.bringToFront().catch(()=>{}); }
+              await bringPageToFront();
               log("      → 可见窗口已就绪：请在屏幕上完成验证，程序会一直等着（不会刷新页面、不会打断你）。");
             }catch(e){ log("      → 切可见窗口失败："+String(e.message).slice(0,80)); }
             /* 关键：不 continue 到下一轮就结束，而是留在 manualVerify 状态里 */
-            manualVerify=true; manualVerifyAt=Date.now();
+            bstate.manualVerify=true; bstate.manualVerifyAt=Date.now();
             break;
           }
           log("      → 检测到验证页（滑块/点选）：已完全停止扫描 15 分钟，这个浏览器窗口不再刷新、不再点击，");
@@ -3288,8 +2442,8 @@ function publishFreshInfo(){
        sessionRebuilds= 本次运行已自动重建几次浏览器会话
      注意必须在这里赋值：freshInfo 是 hits.json 里 fresh 那一坨的唯一来源，
      只在 selfcheck 里读全局变量的话面板拿不到。 */
-  freshInfo.staleRounds=staleRounds;
-  freshInfo.sessionRebuilds=sessionRebuilds;
+  freshInfo.staleRounds=bstate.staleRounds;
+  freshInfo.sessionRebuilds=bstate.sessionRebuilds;
   /* 面板要给"登录已失效"弹一条醒目横幅，必须有独立、明确的判断依据，
      不能靠解析 degradedWhy 的字符串（文案一改横幅就失灵）。
      loginBad = unb 缺失 或 havana 会话标记不足 2 个 —— 两者任一成立，
@@ -3311,7 +2465,7 @@ function publishFreshInfo(){
   freshInfo.throttled=throttled;
   freshInfo.throttle={level:throttle.level||0,until:(throttle.until||0)>Date.now()?new Date(throttle.until).toISOString():null,
     reason:throttle.reason||"",count:throttle.count||0};
-  freshInfo.lastRequest=lastSearchMeta||null;
+  freshInfo.lastRequest=bstate.lastSearchMeta||null;
   if(worst){
     freshInfo.scope=worst.scope;
     freshInfo.narrowScope=worst.narrowScope;
@@ -3660,9 +2814,9 @@ function startProxy(){
           res.writeHead(200,{"content-type":"application/json; charset=utf-8","cache-control":"no-store"});
           return res.end(JSON.stringify({ok:true,keyword:"",groups:[],fromCache:true}));
         }
-        if(filterTreeCache[key]){
+        if(bstate.filterTreeCache[key]){
           res.writeHead(200,{"content-type":"application/json; charset=utf-8","cache-control":"no-store"});
-          return res.end(JSON.stringify({ok:true,keyword:kw,groups:filterTreeCache[key],fromCache:true,holdOnce:!!holdOn}));
+          return res.end(JSON.stringify({ok:true,keyword:kw,groups:bstate.filterTreeCache[key],fromCache:true,holdOnce:!!holdOn}));
         }
         /* 【筛选项缓存只读 2026-11-04】cacheOnly=1 时只回缓存，绝不触网。
            用途：面板刷新后要把「已保存的筛选项」重新画出来 —— 这时候不该为了一次渲染
@@ -3686,7 +2840,7 @@ function startProxy(){
           log("[筛选项] 待命期一次性拉取（关键词："+kw+"）—— 只发 1 个请求，不进扫描循环");
         }
         await withPageLock("filtertree",function(){ return callSearch(task,1); });
-        const groups=filterTreeCache[key]||[];
+        const groups=bstate.filterTreeCache[key]||[];
         res.writeHead(200,{"content-type":"application/json; charset=utf-8","cache-control":"no-store"});
         return res.end(JSON.stringify({ok:true,keyword:kw,groups:groups,fromCache:false,holdOnce:holdOnce}));
       }catch(e){
@@ -3701,7 +2855,7 @@ function startProxy(){
       filterTreeLoad();
       res.writeHead(200,{"content-type":"application/json; charset=utf-8","cache-control":"no-store"});
       const out={};
-      Object.keys(filterTreeCache).forEach(function(k){ out[k]=filterTreeCache[k]; });
+      Object.keys(bstate.filterTreeCache).forEach(function(k){ out[k]=bstate.filterTreeCache[k]; });
       return res.end(JSON.stringify({ok:true,count:Object.keys(out).length,trees:out}));
     }
 
@@ -4321,7 +3475,7 @@ function startProxy(){
       const q=u.split("?")[0];
       if(q==="/__scan/qr"){
         /* 已经登录了就不用出码了：给一张很小的占位 PNG，面板那边会先查 qrstatus */
-        if(loginOkAt&&Date.now()-loginOkAt<300000&&freshInfo.loginBad!==true){
+        if(bstate.loginOkAt&&Date.now()-bstate.loginOkAt<300000&&freshInfo.loginBad!==true){
           const body=JSON.stringify({ok:true,logged:true});
           res.writeHead(200,{"content-type":"application/json; charset=utf-8","cache-control":"no-store"});
           return res.end(body);
@@ -4345,7 +3499,7 @@ function startProxy(){
            跟主监控正在用的 cookie 根本不是一回事，扫完还是一样。
            现在：主监控登录态（freshInfo.loginUnb 且没被判 loginBad）也算已登录，
            并用 sessLogged / mainLogged 分开告知来源，面板可以按需展示。 */
-        const __sessOk=!!(loginSess&&loginSess.ctx);
+        const __sessOk=!!(bstate.loginSess&&bstate.loginSess.ctx);
         const __mainOk=!!(freshInfo.loginUnb&&freshInfo.loginBad!==true);
         out.logged=__sessOk||__mainOk;
         /* 【2026-11-05】sessLogged 必须表示"这次扫码真的扫到了新账号"，
@@ -4354,15 +3508,15 @@ function startProxy(){
         out.sessLogged=false;
         out.mainLogged=__mainOk;
         if(__mainOk&&!out.unb) out.unb=freshInfo.loginUnb;
-        if(loginSess&&loginSess.ctx){
-          loginSess.lastHit=Date.now();
-          out.age=Math.round((Date.now()-(loginSess.at||Date.now()))/1000);
+        if(bstate.loginSess&&bstate.loginSess.ctx){
+          bstate.loginSess.lastHit=Date.now();
+          out.age=Math.round((Date.now()-(bstate.loginSess.at||Date.now()))/1000);
           try{
             const r=await loginSessFinish();
             if(r&&r.logged){ out.logged=true; out.sessLogged=true; out.unb=r.unb; out.injected=r.injected||0; }
           }catch(e){ out.err=String(e.message).slice(0,120); }
-        }else if(loginSess&&loginSess.err){
-          out.err=loginSess.err;
+        }else if(bstate.loginSess&&bstate.loginSess.err){
+          out.err=bstate.loginSess.err;
         }
         /* 上面的 loginSessFinish 分支只会把 logged 置 true，不会置 false；
            这里再兜一次，保证主监控已登录时不会被改成未登录。 */
@@ -4473,9 +3627,9 @@ function startProxy(){
           try{ fs.copyFileSync(COOKIEF,__lb); }catch(e){}
         }
         if(fs.existsSync(COOKIEF)){ try{ fs.unlinkSync(COOKIEF); }catch(e){} }
-        loggedOut=true;
-        loginOkAt=0; loginOkUnb=null;
-        if(ctx){ try{ await ctx.clearCookies(); }catch(e){} }
+        bstate.loggedOut=true;
+        bstate.loginOkAt=0; bstate.loginOkUnb=null;
+        await clearBrowserCookies();
         loginSessClose();
         freshInfo.loginUnb=null;
         freshInfo.loginStrong=0;
@@ -4559,12 +3713,12 @@ function startProxy(){
         /* ④ 少返（服务端说 N 条、实际只给几条）：这是"接口还通但被降级"的信号，比报错更隐蔽。 */
         if(freshInfo.degraded) add("warn","degraded","数据质量",
           "疑似被风控降级："+(freshInfo.note||"服务端少返")
-            +(sessionRebuilds>0?"（本次运行已自动重建会话 "+sessionRebuilds+" 次）":""),
-          sessionRebuilds>0
-            ? "已自动重建 "+sessionRebuilds+" 次仍在给旧数据 —— 多半是平台侧缓存，等十几分钟再看；别急着重登"
+            +(bstate.sessionRebuilds>0?"（本次运行已自动重建会话 "+bstate.sessionRebuilds+" 次）":""),
+          bstate.sessionRebuilds>0
+            ? "已自动重建 "+bstate.sessionRebuilds+" 次仍在给旧数据 —— 多半是平台侧缓存，等十几分钟再看；别急着重登"
             : "下一轮起若连续旧数据会自动重建会话，不用手动处理");
         else{
-          const meta=lastSearchMeta||{};
+          const meta=bstate.lastSearchMeta||{};
           if(meta.rows!=null&&meta.requested&&meta.declared!=null&&meta.rows<Math.floor(meta.requested/2)&&meta.declared>meta.rows)
             add("warn","degraded","数据质量","最后一页要 "+meta.requested+" 条只给了 "+meta.rows+" 条（服务端自报 "+meta.declared+" 条）","可能是限流前兆，观察下一轮");
           else add("ok","degraded","数据质量","没有少返，数据量正常");
@@ -4649,7 +3803,7 @@ function startProxy(){
                 lastRoundDoneAt:lastRoundDoneAt?new Date(lastRoundDoneAt).toISOString():null,
                 lastRoundErr:lastRoundErr, lastRoundFresh:lastRoundFresh, lastRoundSeeded:lastRoundSeeded,
                 degraded:!!freshInfo.degraded, note:freshInfo.note||"", nextScanAt:nextScanAt,
-                staleRounds:staleRounds, sessionRebuilds:sessionRebuilds,
+                staleRounds:bstate.staleRounds, sessionRebuilds:bstate.sessionRebuilds,
                 hits:hits.length, seen:Object.keys(seen).length, priceMem:priceMemory.count(),
                 chromium:chromiumVer }
         };
@@ -4862,25 +4016,13 @@ function seedThrottleFromLog(){
   }catch(e){}
 }
 
-/* 页面上是不是正弹着验证（滑块 / "请依次连出" 点选 / 安全验证弹窗）？
-   只读 DOM innerText，不发请求、不点击 —— 用来判断"能不能人工去点验证"。
-   注意：manualVerify / manualVerifyAt 已在文件上方（ensurePage 之前）声明，此处不再重复声明。 */
-async function pageLooksChallenged(){
-  try{
-    if(!page||page.isClosed()) return false;
-    return await page.evaluate(()=>{
-      const t=((document.body&&document.body.innerText)||"");
-      if(/请依次连出|拖动滑块|安全验证|点击完成验证|验证失败|滑块验证/.test(t)) return true;
-      return !!(document.querySelector('.nc-container,.nc_iconfont,.nc_wrapper,#baxia-dialog-content,iframe[src*="punish"],iframe[src*="captcha"]'));
-    });
-  }catch(e){ return false; }
-}
+/* pageLooksChallenged 已纯搬家至 src/browser.cjs */
 
 (async()=>{
   fs.mkdirSync(DATA,{recursive:true});
   log("=== 闲鱼扫货监控启动 ===");
   filterTreeLoad();
-  try{ const _n=Object.keys(filterTreeCache).length; if(_n) log("筛选项缓存：已载入 "+_n+" 个关键词的官方筛选项"); }catch(e){}
+  try{ const _n=Object.keys(bstate.filterTreeCache).length; if(_n) log("筛选项缓存：已载入 "+_n+" 个关键词的官方筛选项"); }catch(e){}
   cleanStaleOnStart();
   seedThrottleFromLog();
   log("任务数: "+(cfg.tasks||[]).length+" | 间隔: "+cfg.intervalSeconds+"s(±"+cfg.jitterSeconds+"s)");
@@ -4923,8 +4065,8 @@ async function pageLooksChallenged(){
       try{
         const list=await callSearch(t0,pg);
         rows=list.length;
-        declared=(pageMeta&&pageMeta.declared!=null)?pageMeta.declared:null;
-        hasNext=(pageMeta&&pageMeta.hasNextPage!=null)?pageMeta.hasNextPage:null;
+        declared=(bstate.pageMeta&&bstate.pageMeta.declared!=null)?bstate.pageMeta.declared:null;
+        hasNext=(bstate.pageMeta&&bstate.pageMeta.hasNextPage!=null)?bstate.pageMeta.hasNextPage:null;
       }catch(e){ err=String(e&&e.message).slice(0,90); }
       out.push({pg:pg,rows:rows,declared:declared,hasNext:hasNext,err:err});
       log("  第"+String(pg).padStart(2)+"页: 拿到 "+String(rows).padStart(3)+" 条 | 服务端自报 "+declared+" | 还有下页="+hasNext+(err?(" | 错误="+err):""));
@@ -4934,7 +4076,7 @@ async function pageLooksChallenged(){
     const empty=out.filter(x=>x.rows===0).map(x=>x.pg);
     log("=== 探针结论：有数据的页 "+got+"/"+out.length+"；空页 "+JSON.stringify(empty)+" ===");
     log("=== 若 26 页以后仍有 30 条，说明 deepMaxPages 可提到 50 走满 1500 条硬上限 ===");
-    try{ await ctx.close(); }catch(e){}
+    await closeBrowserQuiet();
     process.exit(0);
   }
   let round=0;  while(!stop){
@@ -4974,9 +4116,9 @@ async function pageLooksChallenged(){
        ① 每轮检查间隔仍为 60s，但单次等待最少给足 120s（用户点滑块需要时间，旧版几秒就跳走）
        ② 验证通过后【延迟 60s 再发请求】：刚过验证立刻扫等于立刻又触发风控
        ③ 全程不退出进程 —— 旧版这里会 continue 到轮末，若 meanwhile 抛错就整个没了 */
-    if(manualVerify){
+    if(bstate.manualVerify){
       /* 至少让用户有 120s 的操作窗口，再判断验证是否通过 */
-      const elapsed=Date.now()-(manualVerifyAt||Date.now());
+      const elapsed=Date.now()-(bstate.manualVerifyAt||Date.now());
       if(elapsed<120000&&(await pageLooksChallenged())){
         const left=Math.ceil((120000-elapsed)/1000);
         log("人工验证等待中：请在浏览器窗口完成验证（还需等待最多 "+left+"s 后自动检测）…");
@@ -4986,14 +4128,13 @@ async function pageLooksChallenged(){
         continue;
       }
       if(!(await pageLooksChallenged())){
-        manualVerify=false;
+        bstate.manualVerify=false;
         log("验证页已消失 → 验证通过。为避免刚过验证又触发风控，静默 60s 后恢复扫描。");
         /* 之前为了过验证切成了可见窗口，这里自动收起，回到无窗口模式 */
-        if(VISIBLE_OVERRIDE){
-          VISIBLE_OVERRIDE=false;
+        if(bstate.VISIBLE_OVERRIDE){
+          bstate.VISIBLE_OVERRIDE=false;
           try{ await saveCookies(); }catch(e){}
-          try{ await ctx.close(); }catch(e){}
-          ctx=null; page=null;
+          await closeBrowserQuiet();
           log("         已收回可见窗口，恢复无窗口模式（下一轮自动重开）。");
         }
         /* 验证刚通过就立刻请求 = 立刻又被挤爆。必须冷却一段。 */
@@ -5004,7 +4145,7 @@ async function pageLooksChallenged(){
         if(stop) break;
         continue;
       }else{
-        const mins=Math.max(1,Math.round((Date.now()-manualVerifyAt)/60000));
+        const mins=Math.max(1,Math.round((Date.now()-bstate.manualVerifyAt)/60000));
         log("人工验证仍未完成（已 "+mins+" 分钟）：本轮不扫描、不刷新页面 —— 请在浏览器窗口里完成验证。");
         nextScanAt=new Date(Date.now()+60000).toISOString();
         await nap(60000);
@@ -5021,7 +4162,7 @@ async function pageLooksChallenged(){
       if(__pc==="stop") break;
       if(__pc==="hold") continue;
     }
-    log("--- 第 "+round+" 轮（"+(process.env.SCAN_MODE_TAG||((cfg.noWindow!==false&&VISIBLE_OVERRIDE===false)?"无窗口":"有头"))+"）---");
+    log("--- 第 "+round+" 轮（"+(process.env.SCAN_MODE_TAG||((cfg.noWindow!==false&&bstate.VISIBLE_OVERRIDE===false)?"无窗口":"有头"))+"）---");
     /* 把本轮结果记下来给「体检」用：成功/异常都要留痕，否则面板只能显示"最后一轮很久以前"，
        分不清是"卡住了"还是"每轮都报错"。 */
     lastRoundAt=Date.now();
@@ -5043,7 +4184,7 @@ async function pageLooksChallenged(){
          · 没被判少返（throttled 为假）
          · 本次运行重建次数没到上限
        任意一条不满足就只累计/清零，不动浏览器。 */
-    if(!stop&&!manualVerify){
+    if(!stop&&!bstate.manualVerify){
       /* 注意：newestAgoMinutes 可能是 null（本轮所有任务都失败/没拿到数据）。
          Number(null)=0 是有限数，会被下面的 isFinite 判成"新鲜"，从而把陈旧计数误清零。
          所以先判空再转数字，拿不到就当作"无结论"，既不累计也不清零。 */
@@ -5052,24 +4193,24 @@ async function pageLooksChallenged(){
       const __coolLeft=Math.max(0,(throttle.until||0)-Date.now());
       const __canRebuild=(__coolLeft<=0&&Number(throttle.level||0)===0
         &&freshInfo.loginBad!==true&&!freshInfo.throttled
-        &&sessionRebuilds<SESSION_REBUILD_MAX);
+        &&bstate.sessionRebuilds<SESSION_REBUILD_MAX);
       if(isFinite(__ago)&&__ago>=STALE_MIN_AGO){
-        staleRounds++;
-        log("   数据陈旧判定：连续 "+staleRounds+"/"+STALE_ROUNDS_TO_REBUILD+" 轮（接口最新 "+__ago+" 分钟前）"
+        bstate.staleRounds++;
+        log("   数据陈旧判定：连续 "+bstate.staleRounds+"/"+STALE_ROUNDS_TO_REBUILD+" 轮（接口最新 "+__ago+" 分钟前）"
           +(__canRebuild?"":" · 本轮不重建（限流中或登录态异常或已达上限）"));
-        if(staleRounds>=STALE_ROUNDS_TO_REBUILD&&__canRebuild){
+        if(bstate.staleRounds>=STALE_ROUNDS_TO_REBUILD&&__canRebuild){
           try{ await hardRebuildSession(__ago+" 分钟前"); }catch(e){ log("   → 重建会话异常: "+String(e&&e.message||e).slice(0,80)); }
         }
-      }else if(isFinite(__ago)&&staleRounds>0){
+      }else if(isFinite(__ago)&&bstate.staleRounds>0){
         log("   ✔ 数据已恢复新鲜（接口最新 "+__ago+" 分钟前），陈旧计数归零");
-        staleRounds=0;
+        bstate.staleRounds=0;
       }
     }
     /* 扫完之后补查卖家主页（第三路商贩信号）。
        放在这里而不是 scanOnce 里面，是因为它要单独占 page、不能被扫描的等待打断；
        而且它自带限速和连败退避，出问题也只会跳过，不影响主流程。
        限流冷却期内不查 —— 那会儿本来就跟风控贴着，别再去加码。 */
-    if(!stop&&!manualVerify&&!((throttle.until||0)>Date.now())){
+    if(!stop&&!bstate.manualVerify&&!((throttle.until||0)>Date.now())){
       try{ await probeSellerProfilesRound(); }catch(e){ log("   [主页信号] 跳过: "+String(e&&e.message).slice(0,80)); }
     }
     const base=(cfg.intervalSeconds||90)*1000;
@@ -5092,28 +4233,7 @@ async function pageLooksChallenged(){
 /* ===== 浏览器进程清理（全部非阻塞，避免关闭卡顿） ===== */
 /* 注：spawnAsync / execSync 已提前到文件第 1 行声明，避免启动 IIFE 调 cleanStaleOnStart() 时踩 TDZ。 */
 
-/* 快速判断有没有残留（tasklist 约 96ms，没有就秒回） */
-function hasStaleBrowsers(){
-  try{
-    const out=execSync('tasklist /FI "IMAGENAME eq chrome.exe" /NH /FO CSV',{windowsHide:true,encoding:"utf8",timeout:4000});
-    return /chrome\.exe/i.test(out);
-  }catch(e){ return false; }
-}
-
-/* 后台异步清理：不等待，不影响退出速度；只按当前项目目录精确匹配，绝不误杀别的目录/工具的 Chrome */
-function killByProfileAsync(){
-  try{
-    /* browser-profile 是取数浏览器；login-profile 是面板扫码登录用的那个独立 profile。
-       两个都要清，否则退出后会留在后台占内存。 */
-    const escPs=function(s){ return String(s||"").replace(/'/g,"''"); };
-    const p1=escPs(path.join(DATA,"browser-profile"));
-    const p2=escPs(path.join(DATA,"login-profile"));
-    const ps="Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'chrome*' -and $_.CommandLine -and ($_.CommandLine.IndexOf('"+p1+"',[StringComparison]::OrdinalIgnoreCase) -ge 0 -or $_.CommandLine.IndexOf('"+p2+"',[StringComparison]::OrdinalIgnoreCase) -ge 0) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
-    const b64=Buffer.from(ps,"utf16le").toString("base64");
-    spawnAsync("powershell",["-NoProfile","-WindowStyle","Hidden","-EncodedCommand",b64],
-      {detached:true,stdio:"ignore",windowsHide:true}).unref();
-  }catch(e){}
-}
+/* hasStaleBrowsers / killByProfileAsync 已纯搬家至 src/browser.cjs */
 
 /* sweepCodeCache / sweepDataJunk 已纯搬家至 src/storage.cjs（文件顶部已解构引入，无 TDZ 风险） */
 
@@ -5139,7 +4259,7 @@ async function shutdown(code,reason){
   flushPendingWrites();
   loginSessClose();
   try{
-    if(ctx){ const _c=ctx; ctx=null; _c.close().catch(function(){}); }
+    closeBrowserFireAndForget();
   }catch(e){}
   /* 不 await ctx.close()：Chromium 8~11 个子进程时 close 会阻塞 1~3 秒，
      端口迟迟不放，托盘「退出程序」干等。改成 fire-and-forget，

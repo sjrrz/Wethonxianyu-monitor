@@ -1,0 +1,854 @@
+'use strict';
+/* ============================================================================
+ * src/browser.cjs —— 浏览器会话、Cookie、独立扫码登录、单页排队锁、搜索与详情抓取
+ * ----------------------------------------------------------------------------
+ * 从 monitor.cjs 纯搬家拆出（逻辑与原版 100% 一致），纯工具函数可直接单元测试。
+ * ========================================================================== */
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { spawn: spawnAsync, execSync } = require('child_process');
+
+const md5 = (s) => crypto.createHash('md5').update(String(s)).digest('hex');
+
+/* 取签名 token（_m_h5_tk）按域名优选：精确 goofish 域优先，避免拿错 .taobao.com 的同名 cookie */
+function goofishTokenOf(list) {
+  const arr = Array.isArray(list) ? list : [];
+  const tk = arr.filter(function (c) { return c && c.name === '_m_h5_tk'; });
+  if (!tk.length) return '';
+  const score = function (c) {
+    const d = String(c.domain || '').toLowerCase();
+    if (d === 'www.goofish.com') return 0;
+    if (d === 'goofish.com' || d === '.goofish.com') return 1;
+    if (d.indexOf('goofish') >= 0) return 2;
+    if (d.indexOf('taobao') >= 0 || d.indexOf('tmall') >= 0 || d.indexOf('alicdn') >= 0) return 9;
+    return 5;
+  };
+  tk.sort(function (a, b) { return score(a) - score(b); });
+  return String(tk[0].value || '').split('_')[0];
+}
+
+function goofishTokenRaw(list) {
+  const arr = Array.isArray(list) ? list : [];
+  const tk = arr.filter(function (c) { return c && c.name === '_m_h5_tk'; });
+  if (!tk.length) return '';
+  tk.sort(function (a, b) {
+    return (String(a.domain || '').indexOf('goofish') >= 0 ? 0 : 9) - (String(b.domain || '').indexOf('goofish') >= 0 ? 0 : 9);
+  });
+  return String(tk[0].value || '');
+}
+
+/* 浏览器单页异步串行互斥锁（顶层入口排队，防止 scanOnce / filtertree / diag / sellerProfile 撞车） */
+function createPageLock() {
+  let chain = Promise.resolve();
+  let owner = '';
+  function withPageLock(label, fn) {
+    const prev = chain;
+    let release = null;
+    const gate = new Promise(function (r) { release = r; });
+    chain = prev.then(function () { return gate; }, function () { return gate; });
+    return prev.then(function () {
+      owner = String(label || '');
+      return Promise.resolve().then(fn);
+    }).finally(function () {
+      if (owner === String(label || '')) owner = '';
+      try { release(); } catch (e) {}
+    });
+  }
+  withPageLock.owner = () => owner;
+  return withPageLock;
+}
+
+/* 登录状态细节提取（纯读取 cookie 列表） */
+function loginDetailOf(all) {
+  const pick = function (n) { return (all || []).find(function (x) { return x.name === n; }) || null; };
+  const daysOf = function (c) {
+    if (!c) return null;
+    const e = Number(c.expires);
+    if (!isFinite(e) || e <= 0) return null;
+    return Math.max(0, Math.round((e * 1000 - Date.now()) / 8640000) / 10);
+  };
+  const hoursOf = function (c) {
+    if (!c) return null;
+    const e = Number(c.expires);
+    if (!isFinite(e) || e <= 0) return null;
+    return Math.max(0, Math.round((e * 1000 - Date.now()) / 360000) / 10);
+  };
+  let nick = '';
+  const tk = pick('tracknick');
+  if (tk) nick = String(tk.value || '');
+  const sd = pick('last_u_xianyu_xianyu_sdkSilent') || pick('last_u_xianyu_web');
+  if (sd) {
+    const raw = String(sd.value || '');
+    const tryParse = function (s) { try { const j = JSON.parse(s); return (j && j.loginId) ? String(j.loginId) : ''; } catch (e) { return ''; } };
+    let got = tryParse(raw);
+    if (!got) { try { got = tryParse(Buffer.from(raw, 'base64').toString('utf8')); } catch (e) {} }
+    if (!got) { try { got = tryParse(decodeURIComponent(raw)); } catch (e) {} }
+    if (got) nick = got;
+  }
+  return {
+    nick: nick,
+    unbDays: daysOf(pick('unb')),
+    tokenHours: hoursOf(pick('_m_h5_tk')),
+    havanaDays: daysOf(pick('havana_lgc2_77')),
+    sgcookieDays: daysOf(pick('sgcookie')),
+    tfstkDays: daysOf(pick('tfstk')),
+    sessionCookies: (all || []).filter(function (c) { return !(Number(c.expires) > 0); }).length,
+    total: (all || []).length,
+    at: new Date().toISOString()
+  };
+}
+
+/* 构造搜索接口 data 参数（纯函数） */
+function buildRequest(task, catalog) {
+  const CATALOG = catalog || { quickFilters: [], sorts: [{ key: 'default', sortField: '', sortValue: '' }], priceSorts: [{ key: '', sortField: '', sortValue: '' }] };
+  const sf = [];
+  const qf = (task.quickFilters || []).filter((k) => (CATALOG.quickFilters || []).some((x) => x.key === k));
+  if (qf.length) sf.push('quickFilter:' + qf.join(','));
+  if (task.minPrice != null || task.maxPrice != null) sf.push('priceRange:' + (task.minPrice ?? '') + ',' + (task.maxPrice ?? ''));
+  if (task.cpvFilters && typeof task.cpvFilters === 'object' && !Array.isArray(task.cpvFilters)) {
+    const cpv = [];
+    Object.keys(task.cpvFilters).forEach(function (pid) {
+      const vids = (Array.isArray(task.cpvFilters[pid]) ? task.cpvFilters[pid] : []).map(function (v) { return String(v); }).filter(Boolean);
+      if (vids.length) cpv.push(String(pid) + ':' + vids.join(','));
+    });
+    if (cpv.length) sf.push(cpv.join(';'));
+  }
+  let sort = (CATALOG.sorts || []).find((s) => s.key === (task.sort || 'default')) || (CATALOG.sorts || [])[0] || { sortField: '', sortValue: '' };
+  const ps = (CATALOG.priceSorts || []).find((s) => s.key === (task.priceSort || '')) || (CATALOG.priceSorts || [])[0] || { sortField: '', sortValue: '' };
+  if (ps.sortField) sort = ps;
+  else if (!sort.sortField) sort = { key: 'create', label: '最新', sortField: 'create', sortValue: 'desc' };
+  const div = {};
+  if (task.province) div.province = task.province;
+  if (task.city) div.city = task.city;
+  if (task.area) div.area = task.area;
+  const extraFilter = (task.province || task.city || task.area)
+    ? JSON.stringify({ divisionList: [div], excludeMultiPlacesSellers: '0', extraDivision: '' })
+    : '{}';
+  return {
+    pageNumber: 1, keyword: task.keyword || '',
+    fromFilter: !!(sf.length || sort.sortField || task.province || task.city || task.area),
+    rowsPerPage: Math.min(30, Math.max(5, task.rowsPerPage || 30)),
+    sortValue: sort.sortValue, sortField: sort.sortField,
+    customDistance: '', gps: '',
+    propValueStr: sf.length ? { searchFilter: sf.join(';') + ';' } : {},
+    customGps: '', searchReqFromPage: 'pcSearch',
+    extraFilterValue: extraFilter, userPositionJson: '{}'
+  };
+}
+
+function detectShortfallFromMeta(meta) {
+  const m = meta || {};
+  if (m.rows == null || !m.requested) return null;
+  const declared = (m.declared != null ? Number(m.declared) : null);
+  if (m.rows >= m.requested) return null;
+  if (declared != null && declared > m.rows) return { declared: declared, got: m.rows };
+  return null;
+}
+
+function detectShortfallForBaseline(pageMetas, gotTotal) {
+  const arr = pageMetas || [];
+  for (let i = 0; i < arr.length; i++) {
+    const m = arr[i] || {};
+    if (m.rows == null || !m.requested) continue;
+    if (m.rows === 0) continue;
+    if (m.hasNextPage === false) continue;
+    const declared = (m.declared != null ? Number(m.declared) : null);
+    if (declared == null) continue;
+    const half = Math.max(1, Math.floor(m.requested / 2));
+    if (m.rows < half && declared > gotTotal) return { declared: declared, got: m.rows, page: i + 1 };
+  }
+  return null;
+}
+
+function createBrowser(deps) {
+  const d = deps || {};
+  const chromium = d.chromium;
+  const DATA = d.dataDir;
+  const APPKEY = d.appKey || '34839810';
+  const UA = d.ua || '';
+  const CATALOG = d.catalog || {};
+  const getCfg = typeof d.getCfg === 'function' ? d.getCfg : () => ({});
+  const getFreshInfo = typeof d.getFreshInfo === 'function' ? d.getFreshInfo : () => ({});
+  const getThrottle = typeof d.getThrottle === 'function' ? d.getThrottle : () => ({});
+  const getDescCache = typeof d.getDescCache === 'function' ? d.getDescCache : () => ({});
+  const setNextScanAt = typeof d.setNextScanAt === 'function' ? d.setNextScanAt : () => {};
+  const readJSON = d.readJSON;
+  const writeJSON = d.writeJSON;
+  const atomicWriteFileSync = d.atomicWriteFileSync;
+  const fmtPublishAt = d.fmtPublishAt;
+  const sleep = d.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const log = typeof d.log === 'function' ? d.log : () => {};
+  const STALE_ROUNDS_TO_REBUILD = Number(d.staleRoundsToRebuild) || 3;
+  const SESSION_REBUILD_MAX = Number(d.sessionRebuildMax) || 3;
+
+  const COOKIEF = path.join(DATA, 'cookies.json');
+  const LOGINPROF = path.join(DATA, 'login-profile');
+  const LASTREQF = path.join(DATA, 'last-request.json');
+  const FILTERTREEF = path.join(DATA, 'filter-tree-cache.json');
+  const LOGIN_MARKS = ['sgcookie', 'tfstk', 'unb'];
+  const SESSION_COOKIES = ['cookie2', '_tb_token_', 'havana_lgc2_77', '_hvn_lgc_'];
+  const QR_TTL_MS = 90000;
+  const ENSURE_PAGE_MAX_TRIES = 3;
+  const FILTERTREE_CACHE_MAX = 50;
+
+  const withPageLock = createPageLock();
+
+  const state = {
+    ctx: null,
+    page: null,
+    VISIBLE_OVERRIDE: false,
+    manualVerify: false,
+    manualVerifyAt: 0,
+    loggedOut: false,
+    loginOkAt: 0,
+    loginOkUnb: null,
+    loginSess: null,
+    pageReloadWanted: false,
+    pageMeta: {},
+    lastSearchMeta: {},
+    filterTreeCache: {},
+    staleRounds: 0,
+    sessionRebuilds: 0
+  };
+
+  let loginIdleTimer = null;
+  let loginQrChain = Promise.resolve();
+  let lastLoginWarn = 0;
+  let filterTreeLoaded = false;
+  const descFail = {};
+
+  async function restoreCookies() {
+    try {
+      if (!fs.existsSync(COOKIEF)) return 0;
+      const cs = JSON.parse(fs.readFileSync(COOKIEF, 'utf8'));
+      if (!Array.isArray(cs) || !cs.length) return 0;
+      await state.ctx.addCookies(cs.map(function (c) {
+        return {
+          name: c.name, value: c.value, domain: c.domain, path: c.path || '/',
+          expires: (typeof c.expires === 'number' ? c.expires : -1),
+          httpOnly: !!c.httpOnly, secure: !!c.secure, sameSite: c.sameSite || 'Lax'
+        };
+      }));
+      return cs.length;
+    } catch (e) { log('还原 cookie 失败: ' + String(e.message).slice(0, 90)); return 0; }
+  }
+
+  async function saveCookies() {
+    if (state.loggedOut) return 0;
+    try {
+      const cs = await state.ctx.cookies();
+      const names = new Set((cs || []).map(function (c) { return c.name; }));
+      if (!names.has('sgcookie') && !names.has('tfstk')) {
+        if (!saveCookies._warned) {
+          saveCookies._warned = true;
+          log('⚠ 本次抓到的 cookie 里没有 sgcookie / tfstk（登录凭证），已跳过写入，保留磁盘上原有那份');
+        }
+        return 0;
+      }
+      saveCookies._warned = false;
+      atomicWriteFileSync(COOKIEF, JSON.stringify(cs, null, 1));
+      return cs.length;
+    } catch (e) { return 0; }
+  }
+  saveCookies._warned = false;
+
+  function loginSessClose() {
+    const s = state.loginSess; state.loginSess = null;
+    if (loginIdleTimer) { clearInterval(loginIdleTimer); loginIdleTimer = null; }
+    if (!s || !s.ctx) return;
+    try { s.ctx.close().catch(function () {}); } catch (e) {}
+  }
+
+  function loginIdleGuard() {
+    if (loginIdleTimer) return;
+    loginIdleTimer = setInterval(function () {
+      if (!state.loginSess) { if (loginIdleTimer) { clearInterval(loginIdleTimer); loginIdleTimer = null; } return; }
+      if (Date.now() - (state.loginSess.lastHit || 0) > 600000) {
+        log('面板扫码登录：10 分钟没动静，自动关闭后台登录页。');
+        loginSessClose();
+      }
+    }, 30000);
+    try { loginIdleTimer.unref && loginIdleTimer.unref(); } catch (e) {}
+  }
+
+  async function loginSessStart() {
+    if (state.loginSess && state.loginSess.ctx) return state.loginSess;
+    loginSessClose();
+    const args = ['--ignore-certificate-errors', '--no-sandbox', '--disable-blink-features=AutomationControlled',
+      '--headless=new', '--window-size=1280,900', '--disk-cache-size=268435456'];
+    const c = await chromium.launchPersistentContext(LOGINPROF, {
+      headless: false, userAgent: UA, locale: 'zh-CN', viewport: { width: 1440, height: 1000 },
+      deviceScaleFactor: 3,
+      serviceWorkers: 'block', args: args
+    });
+    const p = c.pages()[0] || await c.newPage();
+    try { p.setDefaultTimeout(45000); } catch (e) {}
+    let baseUnb = null;
+    try {
+      await c.clearCookies();
+      const cs = await c.cookies();
+      baseUnb = (cs.find(function (x) { return x.name === 'unb'; }) || {}).value || null;
+    } catch (e) {}
+    state.loginSess = { ctx: c, page: p, at: Date.now(), lastHit: Date.now(), png: null, err: '', baseUnb: baseUnb, finishing: false };
+    loginIdleGuard();
+    log('面板扫码登录：后台登录页已打开（独立 profile，不影响正在跑的扫描）');
+    return state.loginSess;
+  }
+
+  async function loginSessQrOnce(forceNew) {
+    const s = await loginSessStart();
+    if (!forceNew && s.png && s.pngAt && Date.now() - s.pngAt < QR_TTL_MS) {
+      s.lastHit = Date.now();
+      return s.png;
+    }
+    const url = 'https://passport.goofish.com/mini_login.htm?lang=zh_cn&appName=xianyu&appEntrance=web'
+      + '&styleType=vertical&bizParams=&notLoadSsoView=false&notKeepLogin=false&isMobile=false&rnd=' + Date.now();
+    await s.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    let box = null;
+    for (let i = 0; i < 22 && !box; i++) {
+      await sleep(600);
+      box = await s.page.evaluate(function () {
+        const cs = [];
+        document.querySelectorAll('canvas').forEach(function (e) {
+          const r = e.getBoundingClientRect();
+          if (r.width >= 100 && r.width <= 260 && Math.abs(r.width - r.height) < 40) {
+            cs.push({ x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) });
+          }
+        });
+        return cs[0] || null;
+      }).catch(function () { return null; });
+    }
+    if (!box) throw new Error('登录二维码没渲染出来（passport 页可能被风控拦了），请改用浏览器窗口登录');
+    const png = await s.page.screenshot({ clip: { x: box.x, y: box.y, width: box.w, height: box.h } });
+    s.at = Date.now();
+    s.lastHit = Date.now();
+    s.png = png;
+    s.pngAt = Date.now();
+    return png;
+  }
+
+  function loginSessQr(forceNew) {
+    const run = loginQrChain.then(function () { return loginSessQrOnce(forceNew); },
+      function () { return loginSessQrOnce(forceNew); });
+    loginQrChain = run.then(function () {}, function () {});
+    return run;
+  }
+
+  async function loginSessFinish() {
+    const s = state.loginSess; if (!s || !s.ctx) return { ok: false, err: '没有登录会话' };
+    if (s.finishing) return { ok: false, err: '正在收尾' };
+    let cs;
+    try { cs = await s.ctx.cookies(); } catch (e) { return { ok: false, err: '读登录 cookie 失败: ' + e.message }; }
+    const unb = (cs.find(function (c) { return c.name === 'unb'; }) || {}).value || null;
+    if (!unb || unb === s.baseUnb) return { ok: false, err: '还没扫到' };
+    s.finishing = true;
+    try { atomicWriteFileSync(COOKIEF, JSON.stringify(cs, null, 1)); } catch (e) {}
+    let injected = 0;
+    if (state.ctx) {
+      try {
+        await state.ctx.addCookies(cs.map(function (c) {
+          return {
+            name: c.name, value: c.value, domain: c.domain, path: c.path || '/',
+            expires: (typeof c.expires === 'number' ? c.expires : -1),
+            httpOnly: !!c.httpOnly, secure: !!c.secure, sameSite: c.sameSite || 'Lax'
+          };
+        }));
+        injected = cs.length;
+        state.pageReloadWanted = true;
+      } catch (e) { log('扫码成功但注入当前浏览器失败: ' + String(e.message).slice(0, 90) + '（cookie 已存盘，重启后照样生效）'); }
+    }
+    loginSessClose();
+    state.loginOkAt = Date.now(); state.loginOkUnb = unb; state.loggedOut = false;
+    try { await checkLogin(); } catch (e) {}
+    try { await saveCookies(); } catch (e) {}
+    const throttle = getThrottle();
+    throttle.until = 0; throttle.level = 0; throttle.reason = ''; throttle.count = 0;
+    setNextScanAt(new Date().toISOString());
+    log('面板扫码登录成功：unb=' + unb + '，已注入当前浏览器 ' + injected + ' 条 cookie（未重启）');
+    return { ok: true, logged: true, unb: unb, injected: injected };
+  }
+
+  async function closeBrowserQuiet() {
+    try { if (state.ctx) await state.ctx.close(); } catch (e) {}
+    state.ctx = null; state.page = null;
+  }
+
+  function closeBrowserFireAndForget() {
+    try {
+      if (state.ctx) { const _c = state.ctx; state.ctx = null; state.page = null; _c.close().catch(function () {}); }
+    } catch (e) {}
+  }
+
+  async function clearBrowserCookies() {
+    if (state.ctx) { try { await state.ctx.clearCookies(); } catch (e) {} }
+  }
+
+  async function bringPageToFront() {
+    if (state.page && !state.page.isClosed()) {
+      await state.page.bringToFront().catch(() => {});
+    }
+  }
+
+  async function screenshotPage(filePath) {
+    if (state.page && !state.page.isClosed()) {
+      await state.page.screenshot({ path: filePath, fullPage: false }).catch(() => {});
+      return true;
+    }
+    return false;
+  }
+
+  function hardRebuildSession(reason) {
+    return withPageLock('rebuildSession', function () { return __hardRebuildSessionImpl(reason); });
+  }
+  async function __hardRebuildSessionImpl(reason) {
+    state.sessionRebuilds++;
+    log('♻ 连续 ' + STALE_ROUNDS_TO_REBUILD + ' 轮只拿到旧数据（接口最新 ' + (reason || '?') + '）→ 自动重建浏览器会话（第 ' + state.sessionRebuilds + '/' + SESSION_REBUILD_MAX + ' 次）');
+    log('   → 不动登录、不动筛选，只是让浏览器重新拉一次登录态和风控令牌');
+    try { await saveCookies(); } catch (e) {}
+    await closeBrowserQuiet();
+    state.staleRounds = 0;
+    await sleep(2000);
+    try { await ensurePage(); log('   → 浏览器已重开，下一轮用新会话取数'); } catch (e) { log('   → 重开失败（下一轮自动重试）: ' + String(e && e.message || e).slice(0, 80)); }
+  }
+
+  async function ensurePage(tries) {
+    const cfg = getCfg();
+    const MAX_TRIES = Number(ENSURE_PAGE_MAX_TRIES) || 3;
+    tries = Number(tries) || 0;
+    if (state.ctx) {
+      let dead = false;
+      try { if (typeof state.ctx.isConnected === 'function' && !state.ctx.isConnected()) dead = true; } catch (e) { dead = true; }
+      if (!dead) { try { state.ctx.pages(); } catch (e) { dead = true; } }
+      if (dead) {
+        log('取数浏览器已关闭或断开 → 自动重新打开（并还原登录 cookie）');
+        await closeBrowserQuiet();
+      }
+    }
+    if (!state.ctx) {
+      const headed = cfg.headless !== true;
+      const noWindow = (cfg.noWindow !== false) && !state.VISIBLE_OVERRIDE;
+      const args = ['--ignore-certificate-errors', '--no-sandbox', '--disable-blink-features=AutomationControlled',
+        '--disk-cache-size=268435456'];
+      if (headed && noWindow) args.push('--headless=new', '--window-size=1280,900');
+      else if (headed) args.push('--window-size=1280,860', '--window-position=40,40');
+      state.ctx = await chromium.launchPersistentContext(path.join(DATA, 'browser-profile'), {
+        headless: !headed, userAgent: UA, locale: 'zh-CN', viewport: { width: 1440, height: 1000 },
+        serviceWorkers: 'block', args: args
+      });
+      if (headed && noWindow) log('浏览器模式: 无窗口（--headless=new，真浏览器内核）—— 屏幕上不会出现窗口；被要求验证时会自动改成可见窗口');
+      else if (headed) log('浏览器模式: 有头（真实 Chromium）—— 这个窗口用于取数，被要求验证时也在这个窗口里点');
+      const n = await restoreCookies();
+      if (n > 0) log('已还原登录 cookie ' + n + ' 条');
+    }
+    if (!state.page || state.page.isClosed()) {
+      try { state.page = state.ctx.pages()[0] || await state.ctx.newPage(); } catch (e) {
+        log('新开页面失败（' + e.message.slice(0, 60) + '）→ 重新拉起浏览器');
+        await closeBrowserQuiet();
+        if (tries + 1 >= MAX_TRIES) {
+          throw new Error('重新拉起浏览器连续失败 ' + MAX_TRIES + ' 次，本轮放弃（下次扫描会再试）：' + String(e.message || e).slice(0, 120));
+        }
+        await sleep(1500);
+        return ensurePage(tries + 1);
+      }
+      state.page.setDefaultTimeout(60000);
+    }
+    if (!state.manualVerify && state.pageReloadWanted) {
+      state.pageReloadWanted = false;
+      try {
+        await state.page.goto('https://www.goofish.com/', { waitUntil: 'domcontentloaded', timeout: 60000 });
+        await sleep(2000);
+        log('扫码登录后：取数页面已按新身份重载（baxia 令牌重新生成）');
+      } catch (e) {}
+    }
+    if (!state.manualVerify && !/goofish\.com/.test(state.page.url() || '')) {
+      await state.page.goto('https://www.goofish.com/', { waitUntil: 'domcontentloaded', timeout: 60000 });
+      await sleep(3000);
+    }
+    if (!state.manualVerify) await checkLogin();
+    return state.page;
+  }
+
+  async function checkLogin() {
+    try {
+      const freshInfo = getFreshInfo();
+      const all = await state.ctx.cookies();
+      const have = new Set(all.map(function (c) { return c.name; }));
+      const pick = function (n) { return (all.find(function (c) { return c.name === n; }) || {}).value || null; };
+      const unb = pick('unb'), sg = pick('sgcookie'), tf = pick('tfstk');
+      const strong = LOGIN_MARKS.filter(function (k) { return have.has(k); });
+      const sess = SESSION_COOKIES.filter(function (k) { return have.has(k); });
+      freshInfo.loginUnb = unb;
+      freshInfo.loginStrong = strong.length;
+      freshInfo.loginMarks = strong;
+      freshInfo.loginSessMarks = sess.length;
+      const hasMain = !!(sg && tf && unb);
+      let level = 'bad', why = '';
+      if (hasMain) {
+        level = 'ok';
+        if (!sess.length) { level = 'warn'; why = '会话级 cookie（cookie2/_tb_token_）暂时缺失，刚开浏览器时常见，通常下一轮自动补全'; }
+      } else {
+        why = '缺少登录凭证：' + [sg ? null : 'sgcookie', tf ? null : 'tfstk', unb ? null : 'unb'].filter(Boolean).join(' / ');
+      }
+      freshInfo.loginLevel = level;
+      freshInfo.loginWhy = why;
+      freshInfo.loginBad = (level === 'bad');
+      freshInfo.login = loginDetailOf(all);
+      if (level === 'ok') {
+        if (freshInfo._logged !== true) { freshInfo._logged = true; log('登录态正常：unb=' + unb + '（sgcookie+tfstk 齐全）'); }
+      } else if (level === 'warn') {
+        if (Date.now() - lastLoginWarn > 600000) {
+          lastLoginWarn = Date.now();
+          log('提示：' + why + '。这不影响抓取，通常下一轮自动恢复。');
+        }
+      } else if (Date.now() - lastLoginWarn > 600000) {
+        lastLoginWarn = Date.now();
+        log('警告：登录已失效（' + why + '）。');
+        log('      平台会把你当游客，只返回约 6 小时前的旧数据 —— 面板上的商品会停在某个时间点不动。');
+        log('      → 双击【0-首次扫码登录.cmd】，或在面板点【登录 / 换号】重新扫码一次（扫完会自动存好 cookie）。');
+      }
+    } catch (e) {}
+  }
+
+  async function pageLooksChallenged() {
+    try {
+      if (!state.page || state.page.isClosed()) return false;
+      return await state.page.evaluate(() => {
+        const t = ((document.body && document.body.innerText) || '');
+        if (/请依次连出|拖动滑块|安全验证|点击完成验证|验证失败|滑块验证/.test(t)) return true;
+        return !!(document.querySelector('.nc-container,.nc_iconfont,.nc_wrapper,#baxia-dialog-content,iframe[src*="punish"],iframe[src*="captcha"]'));
+      });
+    } catch (e) { return false; }
+  }
+
+  function filterTreeLoad() {
+    if (filterTreeLoaded) return;
+    filterTreeLoaded = true;
+    try {
+      const o = readJSON(FILTERTREEF, null);
+      if (o && typeof o === 'object') state.filterTreeCache = o;
+    } catch (e) {}
+  }
+  function filterTreeSave() {
+    try { writeJSON(FILTERTREEF, state.filterTreeCache); } catch (e) {}
+  }
+  function filterTreeStore(key, groups) {
+    try {
+      state.filterTreeCache[key] = groups;
+      const keys = Object.keys(state.filterTreeCache);
+      if (keys.length > FILTERTREE_CACHE_MAX) {
+        const drop = keys.slice(0, keys.length - FILTERTREE_CACHE_MAX);
+        drop.forEach(function (k) { delete state.filterTreeCache[k]; });
+      }
+      filterTreeSave();
+    } catch (e) {}
+  }
+
+  function detectShortfall() {
+    return detectShortfallFromMeta(state.lastSearchMeta);
+  }
+
+  async function callSearch(task, pageNo) {
+    const cfg = getCfg();
+    pageNo = pageNo || 1;
+    const p = await ensurePage();
+    const searchUrl = 'https://www.goofish.com/search?q=' + encodeURIComponent(task.keyword || '') + '&__pg=' + pageNo;
+    const wanted = JSON.stringify(buildRequest(task, CATALOG));
+
+    const raw = await new Promise(function (resolve, reject) {
+      let settled = false;
+      const cleanup = function () {
+        try { p.off('response', onResp); } catch (e) {}
+        try { p.unroute('**/*idlemtopsearch*', onRoute); } catch (e) {}
+        try { if (typeof __cst !== 'undefined' && __cst) clearTimeout(__cst); } catch (e) {}
+      };
+      const finish = function (fn, arg) { if (settled) return; settled = true; cleanup(); fn(arg); };
+
+      const onRoute = async function (route) {
+        const r = route.request();
+        try {
+          const u = new URL(r.url());
+          const pd = r.postData() || '';
+          const m = /data=([^&]*)/.exec(pd);
+          if (m && u.pathname.indexOf('idlemtopsearch.pc.search/1.0') >= 0) {
+            const obj = JSON.parse(decodeURIComponent(m[1]));
+            obj.pageNumber = pageNo;
+            const mine = JSON.parse(wanted);
+            ['fromFilter', 'sortField', 'sortValue', 'propValueStr', 'extraFilterValue', 'rowsPerPage'].forEach(function (k) {
+              if (mine[k] !== undefined) obj[k] = mine[k];
+            });
+            const nd = JSON.stringify(obj);
+            const t = u.searchParams.get('t');
+            const cs = await state.ctx.cookies();
+            const token = goofishTokenOf(cs);
+            if (token && t) u.searchParams.set('sign', md5(token + '&' + t + '&' + APPKEY + '&' + nd));
+            const segs = String(pd || '').split('&');
+            let hit = false;
+            const keep = segs.map(function (sg) {
+              if (sg.slice(0, 5) === 'data=') { hit = true; return 'data=' + encodeURIComponent(nd); }
+              return sg;
+            });
+            if (!hit) keep.unshift('data=' + encodeURIComponent(nd));
+            const newPd = keep.join('&');
+            const bxNames = keep.filter(function (sg) { return /^bx[-_]/.test(sg); }).map(function (sg) { return sg.split('=')[0]; });
+            if (!bxNames.length) log('警告：原始请求不含 bx-* 风控令牌，返回结果可能被风控降级');
+            return route.continue({ url: u.toString(), postData: newPd });
+          }
+        } catch (e) {}
+        return route.continue();
+      };
+
+      const onResp = async function (r) {
+        if (r.url().indexOf('idlemtopsearch.pc.search/1.0') < 0) return;
+        let body = ''; try { body = await r.text(); } catch (e) { return; }
+        finish(resolve, body);
+      };
+
+      p.route('**/*idlemtopsearch*', onRoute).then(function () {
+        p.on('response', onResp);
+        p.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(function (e) {
+          finish(reject, new Error('打开搜索页失败: ' + e.message));
+        });
+      }).catch(function (e) { finish(reject, new Error('注册拦截失败: ' + e.message)); });
+
+      const __cst = setTimeout(function () { finish(reject, new Error('搜索超时（35秒，接口未回包）')); }, 35000);
+      if (__cst.unref) __cst.unref();
+    });
+
+    let j; try { j = JSON.parse(raw); } catch (e) { throw new Error('响应非JSON: ' + String(raw).slice(0, 80)); }
+    const ret = (j.ret || []).join('|');
+    if (!/SUCCESS/.test(ret)) throw new Error('接口返回: ' + ret.slice(0, 120));
+    const off = (cfg.publishTimeOffsetHours || 0) * 3600000;
+    const items = [];
+    for (const it of ((j.data && j.data.resultList) || [])) {
+      const m = (it.data && it.data.item && it.data.item.main) || {}, ex = m.exContent || {}, a = (m.clickParam && m.clickParam.args) || {};
+      const id = String(ex.itemId || a.item_id || '');
+      if (!id) continue;
+      const pt = Number(a.publishTime || 0);
+      let credit = '', relTime = '';
+      try {
+        const ft = ex.fishTags;
+        if (ft && typeof ft === 'object') {
+          Object.keys(ft).forEach(function (g) {
+            const tl = ft[g] && ft[g].tagList;
+            if (!Array.isArray(tl)) return;
+            tl.forEach(function (x) {
+              const c = x && x.data && x.data.content;
+              if (!c) return;
+              const mm = /卖家信用(极好|优秀|良好|一般)/.exec(c);
+              if (mm) credit = mm[1];
+              if (/(分钟|小时|天)前发布|刚刚发布/.test(c)) relTime = c;
+            });
+          });
+        }
+      } catch (e) {}
+      let tags = [];
+      try {
+        const su = JSON.parse(a.serviceUtParams || '[]');
+        su.forEach(function (x) {
+          const c = x && x.args && x.args.content;
+          if (c && String(c).length < 30) tags.push(String(c));
+        });
+      } catch (e) {}
+      let sid = '';
+      try {
+        const jh = (ex.jump2XianYuHao && ex.jump2XianYuHao.clickParam && ex.jump2XianYuHao.clickParam.args) || {};
+        sid = String(jh.seller_id || a.seller_id || '');
+      } catch (e) {}
+      let sellerRate = '', sellerDeals = 0;
+      try {
+        const tl = (ex.userFishShopLabel && ex.userFishShopLabel.tagList) || [];
+        for (const x of tl) {
+          const c = x && x.data && x.data.content;
+          if (!c) continue;
+          const m1 = /(\d+(?:\.\d+)?)\s*条评价/.exec(c); if (m1) sellerDeals = Number(m1[1]);
+          const m2 = /好评率\s*(\d+(?:\.\d+)?)%/.exec(c); if (m2) sellerRate = m2[1] + '%';
+        }
+      } catch (e) {}
+      if (!sellerDeals) sellerRate = '';
+      const _p = a.price, _sent = (_p != null && Number(_p) >= 1000000);
+      items.push({
+        itemId: id, task: task.name, keyword: task.keyword, credit: credit, relTime: relTime, tags: tags,
+        title: String(ex.title || '').replace(/\s+/g, ' ').trim(),
+        price: Number(_p), priceText: _sent ? '价格面议' : ('¥' + (_p == null ? '' : _p)),
+        area: ex.area || '', seller: ex.userNickName || '',
+        sellerId: sid, sellerRate: sellerRate, sellerDeals: sellerDeals,
+        publishTime: pt, publishTimeAdjusted: pt ? pt + off : 0,
+        publishAt: pt ? fmtPublishAt(pt + off) : '',
+        ageMinutes: pt ? Math.round((Date.now() - (pt + off)) / 60000) : null,
+        pic: (ex.picUrl || '').replace(/^http:/, 'https:'),
+        url: 'https://www.goofish.com/item?id=' + id,
+        foundAt: new Date().toISOString()
+      });
+    }
+    try {
+      const wantObj = JSON.parse(wanted);
+      const ri = (j.data && j.data.resultInfo) || {};
+      const rf = ri.searchResControlFields || {};
+      const declared = (rf.numFound != null ? Number(rf.numFound) : (ri.numFound != null ? Number(ri.numFound) : (ri.totalCount != null ? Number(ri.totalCount) : null)));
+      const meta = {
+        at: new Date().toISOString(), task: task.name, pageNo: pageNo, keyword: task.keyword,
+        params: wantObj, requested: Number(wantObj.rowsPerPage || 0), rows: items.length,
+        declared: (isFinite(declared) ? declared : null),
+        hasNextPage: (ri.hasNextPage == null ? null : !!ri.hasNextPage),
+        resultInfoKeys: Object.keys(ri).slice(0, 18),
+        rawListLen: ((j.data && j.data.resultList) || []).length
+      };
+      state.pageMeta = meta;
+      if (pageNo === 1) {
+        state.lastSearchMeta = meta;
+        try {
+          const cpv = (ri.sqiControlFields && ri.sqiControlFields.cpvNavigatorDo && ri.sqiControlFields.cpvNavigatorDo.tabList) || [];
+          if (cpv.length) {
+            filterTreeStore(String(task.keyword || '').toLowerCase(), cpv.map(function (g) {
+              return {
+                pid: String(g.pid || ''), pname: g.pname || '', values: (g.pvTermList || []).map(function (x) {
+                  return { vid: String(x.vid != null ? x.vid : ''), label: x.vname || String(x.vid || '') };
+                })
+              };
+            }));
+          }
+        } catch (e) {}
+        let hist = readJSON(LASTREQF, []); if (!Array.isArray(hist)) hist = [];
+        hist.push(meta); writeJSON(LASTREQF, hist.slice(-40));
+        const sf = detectShortfall();
+        if (sf) log('注意：第1页只要到 ' + sf.got + ' 条，服务端却自报有 ' + sf.declared + ' 条 —— 疑似被限流少返（不是没货）');
+      }
+    } catch (e) {}
+    return items;
+  }
+
+  async function fetchDesc(itemId) {
+    let p;
+    try { p = await ensurePage(); } catch (e) { return null; }
+    let done = false, captured = null;
+    const onRoute = async (route) => {
+      const r = route.request();
+      try {
+        const u = new URL(r.url());
+        const pd = r.postData() || '';
+        const m = /data=([^&]*)/.exec(pd);
+        if (m && !done) {
+          done = true;
+          const obj = JSON.parse(decodeURIComponent(m[1]));
+          obj.itemId = String(itemId);
+          const nd = JSON.stringify(obj);
+          const t = u.searchParams.get('t');
+          const cs = await state.ctx.cookies();
+          const token = goofishTokenOf(cs);
+          if (token && t) u.searchParams.set('sign', md5(token + '&' + t + '&' + APPKEY + '&' + nd));
+          return route.continue({ url: u.toString(), postData: 'data=' + encodeURIComponent(nd) });
+        }
+      } catch (e) {}
+      return route.continue();
+    };
+    const onResp = async (r) => {
+      if (captured) return;
+      if (r.url().indexOf('idle.pc.detail') < 0) return;
+      try {
+        const t = await r.text();
+        if (t.indexOf('"desc"') < 0) return;
+        const j = JSON.parse(t);
+        const it = (j.data && j.data.itemDO) || {};
+        captured = { title: it.title || '', desc: String(it.desc || '').slice(0, 2000) };
+      } catch (e) {}
+    };
+    try {
+      await p.route('**/*idle.pc.detail*', onRoute);
+      p.on('response', onResp);
+      try { await p.goto('https://www.goofish.com/item?id=' + itemId, { waitUntil: 'commit', timeout: 20000 }); } catch (e) {}
+      for (let i = 0; i < 30 && !captured; i++) await sleep(150);
+    } finally {
+      try { await p.unroute('**/*idle.pc.detail*', onRoute); } catch (e) {}
+      try { p.off('response', onResp); } catch (e) {}
+    }
+    return captured;
+  }
+
+  async function getDesc(itemId) {
+    const descCache = getDescCache();
+    if (Object.prototype.hasOwnProperty.call(descCache, itemId)) return descCache[itemId];
+    let d = null;
+    try {
+      const r = await fetchDesc(itemId);
+      if (r && typeof r.desc === 'string' && r.desc.length) d = r.desc;
+    } catch (e) {}
+    if (d == null) {
+      descFail[itemId] = (descFail[itemId] || 0) + 1;
+      if (descFail[itemId] < 3) return null;
+      d = '';
+    }
+    delete descFail[itemId];
+    if (d === '') { return null; }
+    descCache[itemId] = d;
+    const keys = Object.keys(descCache);
+    if (keys.length > 4000) { keys.slice(0, keys.length - 3000).forEach(function (k) { delete descCache[k]; }); }
+    return d;
+  }
+
+  function hasStaleBrowsers() {
+    try {
+      const out = execSync('tasklist /FI "IMAGENAME eq chrome.exe" /NH /FO CSV', { windowsHide: true, encoding: 'utf8', timeout: 4000 });
+      return /chrome\.exe/i.test(out);
+    } catch (e) { return false; }
+  }
+
+  function killByProfileAsync() {
+    try {
+      const escPs = function (s) { return String(s || '').replace(/'/g, "''"); };
+      const p1 = escPs(path.join(DATA, 'browser-profile'));
+      const p2 = escPs(path.join(DATA, 'login-profile'));
+      const ps = "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'chrome*' -and $_.CommandLine -and ($_.CommandLine.IndexOf('" + p1 + "',[StringComparison]::OrdinalIgnoreCase) -ge 0 -or $_.CommandLine.IndexOf('" + p2 + "',[StringComparison]::OrdinalIgnoreCase) -ge 0) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
+      const b64 = Buffer.from(ps, 'utf16le').toString('base64');
+      spawnAsync('powershell', ['-NoProfile', '-WindowStyle', 'Hidden', '-EncodedCommand', b64],
+        { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    } catch (e) {}
+  }
+
+  return {
+    state,
+    COOKIEF,
+    LOGINPROF,
+    LASTREQF,
+    FILTERTREEF,
+    withPageLock,
+    restoreCookies,
+    saveCookies,
+    loginSessClose,
+    loginSessStart,
+    loginSessQr,
+    loginSessFinish,
+    closeBrowserQuiet,
+    closeBrowserFireAndForget,
+    clearBrowserCookies,
+    bringPageToFront,
+    screenshotPage,
+    hardRebuildSession,
+    ensurePage,
+    checkLogin,
+    pageLooksChallenged,
+    buildRequest: (task) => buildRequest(task, CATALOG),
+    filterTreeLoad,
+    filterTreeSave,
+    filterTreeStore,
+    detectShortfall,
+    detectShortfallForBaseline,
+    callSearch,
+    fetchDesc,
+    getDesc,
+    hasStaleBrowsers,
+    killByProfileAsync
+  };
+}
+
+module.exports = {
+  createBrowser,
+  createPageLock,
+  goofishTokenOf,
+  goofishTokenRaw,
+  loginDetailOf,
+  buildRequest,
+  detectShortfallFromMeta,
+  detectShortfallForBaseline
+};
