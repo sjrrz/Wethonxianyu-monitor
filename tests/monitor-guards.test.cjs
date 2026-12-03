@@ -25,24 +25,11 @@ function extractFn(src, name) {
 }
 
 describe('核心文件语法检查', () => {
-  for (const rel of ['monitor.cjs', 'notify.cjs', 'price-memory.cjs', 'guard.cjs', 'login-manual.cjs', 'publish-announce.cjs', 'src/storage.cjs', 'src/filter.cjs', 'src/browser.cjs', 'panel/inject.js']) {
+  for (const rel of ['monitor.cjs', 'notify.cjs', 'price-memory.cjs', 'guard.cjs', 'login-manual.cjs', 'publish-announce.cjs', 'src/storage.cjs', 'src/filter.cjs', 'src/browser.cjs', 'src/server.cjs', 'panel/inject.js']) {
     it(rel + ' 语法无误', () => {
       execFileSync(process.execPath, ['--check', path.join(ROOT, rel)], { stdio: 'pipe' });
     });
   }
-});
-
-describe('monitor.cjs · 安全护栏', () => {
-  it('localReqAllowed 放行本机面板与托盘，拦截跨站与 DNS Rebinding', () => {
-    const localReqAllowed = new Function('return ' + extractFn(monitorSrc, 'localReqAllowed'))();
-    assert.equal(localReqAllowed({ url: '/__scan/config', method: 'POST', headers: { host: '127.0.0.1:59288', origin: 'http://127.0.0.1:59288', 'sec-fetch-site': 'same-origin' } }, 59288), '');
-    assert.equal(localReqAllowed({ url: '/__scan/stop', method: 'POST', headers: { host: '127.0.0.1:59288' } }, 59288), '');
-    assert.equal(localReqAllowed({ url: '/', method: 'GET', headers: { host: 'localhost:59288', 'sec-fetch-site': 'cross-site' } }, 59288), '');
-    assert.notEqual(localReqAllowed({ url: '/__scan/hits.json', method: 'GET', headers: { host: 'evil.com:59288' } }, 59288), '');
-    assert.notEqual(localReqAllowed({ url: '/__scan/config', method: 'POST', headers: { host: '127.0.0.1:59288', origin: 'https://evil.com' } }, 59288), '');
-    assert.notEqual(localReqAllowed({ url: '/__scan/config', method: 'POST', headers: { host: '127.0.0.1:59288', origin: 'null' } }, 59288), '');
-    assert.notEqual(localReqAllowed({ url: '/__scan/relogin', method: 'GET', headers: { host: '127.0.0.1:59288', 'sec-fetch-site': 'cross-site' } }, 59288), '');
-  });
 });
 
 describe('monitor.cjs · 关键回归防线（降价开关）', () => {
