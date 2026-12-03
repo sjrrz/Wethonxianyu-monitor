@@ -25,15 +25,16 @@ function extractFn(src, name) {
 }
 
 describe('核心文件语法检查', () => {
-  for (const rel of ['monitor.cjs', 'notify.cjs', 'price-memory.cjs', 'guard.cjs', 'login-manual.cjs', 'publish-announce.cjs', 'src/storage.cjs', 'src/filter.cjs', 'src/browser.cjs', 'src/server.cjs', 'panel/inject.js']) {
+  for (const rel of ['monitor.cjs', 'notify.cjs', 'price-memory.cjs', 'guard.cjs', 'login-manual.cjs', 'publish-announce.cjs', 'src/storage.cjs', 'src/filter.cjs', 'src/browser.cjs', 'src/scanner.cjs', 'src/server.cjs', 'panel/inject.js']) {
     it(rel + ' 语法无误', () => {
       execFileSync(process.execPath, ['--check', path.join(ROOT, rel)], { stdio: 'pipe' });
     });
   }
 });
 
-describe('monitor.cjs · 关键回归防线（降价开关）', () => {
+describe('src/scanner.cjs · 关键回归防线（降价开关）', () => {
   it('降价开关逻辑方向正确', () => {
-    assert.match(monitorSrc, /const ren=isRenotify&&ncfg\.priceDropNotify!==false&&dropEnough;/);
+    const scannerSrc = fs.readFileSync(path.join(ROOT, 'src', 'scanner.cjs'), 'utf8');
+    assert.match(scannerSrc, /const ren=isRenotify&&ncfg\.priceDropNotify!==false&&dropEnough;/);
   });
 });

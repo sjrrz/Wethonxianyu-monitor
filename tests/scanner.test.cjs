@@ -1,0 +1,190 @@
+'use strict';
+const { describe, it } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const notifyLayer = require('../notify.cjs');
+const priceMemory = require('../price-memory.cjs');
+const { createScanner, sigOfTask } = require('../src/scanner.cjs');
+const { createStorage } = require('../src/storage.cjs');
+
+function makeTempScanner(extra) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xy-scanner-test-'));
+  const st = createStorage({ dataDir: dir, silentConsole: true });
+  const o = extra || {};
+  const cfg = o.cfg || {
+    tasks: [],
+    seedMaxAgeHours: 24,
+    notify: {
+      enabled: true,
+      priceDropNotify: true,
+      priceDropPct: 0.03,
+      channels: {
+        bark: { enabled: true, url: 'https://api.day.app/SECRET_KEY_123456' },
+        feishu: { enabled: false, webhook: 'https://open.feishu.cn/hook/abc', secret: 'mysec' }
+      }
+    }
+  };
+  let hits = o.hits || [];
+  const seen = o.seen || {};
+  const scanner = createScanner({
+    DATA: dir,
+    DESCCF: path.join(dir, 'desc-cache.json'),
+    HITSF: path.join(dir, 'hits.json'),
+    SEENF: path.join(dir, 'seen.json'),
+    WORDF: path.join(dir, 'word-hits.json'),
+    CATALOG: { quickFilters: [], sorts: [], priceSorts: [] },
+    TASK_STATUS: {},
+    cfg,
+    freshInfo: {},
+    bstate: { pageMeta: {}, lastSearchMeta: {}, staleRounds: 0, sessionRebuilds: 0 },
+    throttle: { level: 0, until: 0, reason: '', count: 0 },
+    seen,
+    descCache: {},
+    notifyLayer,
+    priceMemory,
+    rt: {
+      get baselineDone() { return true; }, set baselineDone(_v) {},
+      get hits() { return hits; }, set hits(v) { hits = v; },
+      get lastUpdate() { return ''; }, set lastUpdate(_v) {},
+      get netErrRounds() { return 0; }, set netErrRounds(_v) {},
+      get signFailRounds() { return 0; }, set signFailRounds(_v) {},
+      get tokenFail() { return 0; }, set tokenFail(_v) {},
+      get writeRound() { return 0; }, set writeRound(_v) {},
+      get holdOn() { return false; },
+      get stop() { return false; }
+    },
+    log: () => {},
+    readJSON: st.readJSON,
+    writeJSON: st.writeJSON,
+    capHits: st.capHits,
+    parsePublishAt: st.parsePublishAt,
+    publishMsOf: st.publishMsOf,
+    sleep: async () => {},
+    nap: async () => {},
+    isNetErr: () => false,
+    netErrBrief: (m) => String(m || ''),
+    holdSet: () => {},
+    withPageLock: (_l, fn) => fn(),
+    ensurePage: async () => null,
+    callSearch: async () => [],
+    getDesc: async () => null,
+    saveCookies: async () => 0,
+    checkLogin: async () => {},
+    closeBrowserQuiet: async () => {},
+    bringPageToFront: async () => {},
+    screenshotPage: async () => false,
+    pageLooksChallenged: async () => false,
+    detectShortfall: () => null,
+    detectShortfallForBaseline: () => null,
+    localFilter: () => true,
+    blockWordsOf: () => [],
+    computeSellerSuspects: () => [],
+    sellerIntroLooksShop: () => false,
+    sellerNameLooksShop: () => false,
+    resetDropStats: () => {},
+    dropStatsLine: () => '',
+    dropPassLine: () => '',
+    noteWordHit: () => {},
+    pruneWordHits: () => {},
+    getWordHits: () => ({}),
+    setSellerBlockSilent: () => {},
+    getSellerBlockSilentCount: () => 0
+  });
+  return { dir, cfg, seen, getHits: () => hits, scanner, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+}
+
+describe('src/scanner.cjs · 任务签名与基线时效闸门', () => {
+  it('sigOfTask 不因 publishDays 或空 cpvFilters 误判条件变更', () => {
+    const t1 = { keyword: '苹果', minPrice: 500, maxPrice: 3000, province: '广西', city: '桂林', sort: 'default', publishDays: 0 };
+    const t2 = { ...t1, publishDays: 7, cpvFilters: {} };
+    const t3 = { ...t1, cpvFilters: { '10': ['20'] } };
+    assert.equal(sigOfTask(t1), sigOfTask(t2));
+    assert.notEqual(sigOfTask(t1), sigOfTask(t3));
+  });
+
+  it('seedAgeKeep 保留时效内与无时间戳商品，筛掉超期老货', () => {
+    const env = makeTempScanner();
+    try {
+      const now = Date.now();
+      const res = env.scanner.seedAgeKeep({}, [
+        { itemId: 'fresh', publishTime: now - 2 * 3600000 },
+        { itemId: 'old', publishTime: now - 48 * 3600000 },
+        { itemId: 'unknown', publishTime: 0 }
+      ]);
+      assert.equal(res.dropped, 1);
+      assert.deepEqual(res.keep.map((x) => x.itemId), ['fresh', 'unknown']);
+    } finally {
+      env.cleanup();
+    }
+  });
+});
+
+describe('src/scanner.cjs · 推送配置掩码、合并与商贩名单管理', () => {
+  it('notifyConfigForPanel 掩码凭据不回传明文，mergeNotifyConfig 留空保留旧值并支持 __clear', () => {
+    const env = makeTempScanner();
+    try {
+      const masked = env.scanner.notifyConfigForPanel(env.cfg.notify);
+      assert.equal(masked.channels.bark.url.filled, true);
+      assert.ok(masked.channels.bark.url.len > 10);
+      assert.equal(typeof masked.channels.bark.url, 'object'); // 绝不回传明文字符串
+
+      // 提交空串 → 保留原 Bark 密钥；__clear 精准清除飞书 secret 但保留 webhook
+      const merged = env.scanner.mergeNotifyConfig({
+        enabled: true,
+        channels: {
+          bark: { enabled: true, url: '' },
+          feishu: { enabled: false, webhook: '', secret: '', __clear: ['secret'] }
+        }
+      });
+      assert.equal(merged.channels.bark.url, 'https://api.day.app/SECRET_KEY_123456');
+      assert.equal(merged.channels.feishu.webhook, 'https://open.feishu.cn/hook/abc');
+      assert.equal(merged.channels.feishu.secret, '');
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('sellerBlockAdd / sellerBlocked / sellerBlockClearHidden / sellerBlockDel 完整闭环', () => {
+    const env = makeTempScanner();
+    try {
+      assert.equal(env.scanner.sellerBlockAdd([{ sellerId: 's1', name: '测试商贩', rate: '95%', deals: 80 }]), 1);
+      assert.equal(env.scanner.sellerBlockAdd([{ sellerId: 's1', name: '测试商贩' }]), 0);
+      assert.ok(env.scanner.sellerBlocked({ sellerId: 's1' }));
+      assert.ok(env.scanner.sellerBlocked({ seller: '测试商贩' }));
+
+      env.scanner.sellerBlocklist.s1.hidden = [{ itemId: 'h1' }, { itemId: 'h2' }];
+      const cleared = env.scanner.sellerBlockClearHidden();
+      assert.deepEqual(cleared, { items: 2, sellers: 1 });
+      assert.deepEqual(env.scanner.sellerBlocklist.s1.hidden, []);
+
+      assert.equal(env.scanner.sellerBlockDel(['s1']), 1);
+      assert.equal(env.scanner.sellerBlocked({ sellerId: 's1' }), null);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('pruneSeen 清理过期条目但绝对保留仍在 hits 中展示的商品', () => {
+    const now = Date.now();
+    const veryOld = now - 120 * 86400000;
+    const env = makeTempScanner({
+      hits: [{ itemId: 'still_in_hits' }],
+      seen: {
+        still_in_hits: veryOld,
+        expired_noise: veryOld,
+        recent_item: now - 3600000
+      }
+    });
+    try {
+      env.scanner.pruneSeen();
+      assert.ok(env.seen.still_in_hits);
+      assert.ok(env.seen.recent_item);
+      assert.equal(env.seen.expired_noise, undefined);
+    } finally {
+      env.cleanup();
+    }
+  });
+});
