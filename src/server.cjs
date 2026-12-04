@@ -112,6 +112,21 @@ function createServer(deps) {
         let b="/*missing*/"; try{b=fs.readFileSync(INJECT,"utf8")}catch(e){}
         res.writeHead(200,{"content-type":"application/javascript; charset=utf-8","cache-control":"no-store"}); return res.end(b);
       }
+      if(u==="/__scan/style.css"||u.startsWith("/__scan/style.css?")){
+        let b=""; try{b=fs.readFileSync(path.join(ROOT,"panel","style.css"),"utf8")}catch(e){}
+        if(!b){ res.writeHead(404,{"content-type":"text/plain; charset=utf-8","cache-control":"no-store"}); return res.end("missing style.css"); }
+        res.writeHead(200,{"content-type":"text/css; charset=utf-8","cache-control":"no-store"}); return res.end(b);
+      }
+      if(u.startsWith("/__scan/panel/")){
+        const seg=u.slice("/__scan/panel/".length).split("?")[0];
+        if(!/^[a-z0-9_-]+\.js$/.test(seg)){
+          res.writeHead(404,{"content-type":"text/plain; charset=utf-8","cache-control":"no-store"}); return res.end("invalid panel script");
+        }
+        const fp=path.join(ROOT,"panel",seg);
+        let b=null; try{ b=fs.readFileSync(fp,"utf8"); }catch(e){}
+        if(b==null){ res.writeHead(404,{"content-type":"text/plain; charset=utf-8","cache-control":"no-store"}); return res.end("missing panel script"); }
+        res.writeHead(200,{"content-type":"application/javascript; charset=utf-8","cache-control":"no-store"}); return res.end(b);
+      }
       /* 网页图标：/favicon.ico、/__scan/favicon.ico 走 favicon.ico；/icon.png 走 icon-web.png（192×192）。
          浏览器默认去根路径要 /favicon.ico（取不到就是白纸标签），
          Chrome/Edge 更认 png，index.html 里两种都声明了，所以这里两种都得能取。

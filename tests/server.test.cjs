@@ -197,6 +197,22 @@ describe('src/server.cjs · 真实本地 HTTP 路由集成测试', () => {
       assert.equal(rCfg.status, 200);
       assert.ok(Array.isArray(JSON.parse(rCfg.text).tasks));
 
+      // 4.5) 面板拆出的 CSS 与子模块脚本正常下发，并拒绝路径穿越
+      const rCss = await httpReq({ port, reqPath: '/__scan/style.css' });
+      assert.equal(rCss.status, 200);
+      assert.match(rCss.headers['content-type'], /text\/css/);
+      assert.ok(rCss.text.includes('#__scan_panel'));
+
+      for (const modName of ['utils.js', 'seller.js', 'notify-ui.js', 'settings.js', 'list.js']) {
+        const rMod = await httpReq({ port, reqPath: '/__scan/panel/' + modName });
+        assert.equal(rMod.status, 200, modName + ' 应返回 200');
+        assert.match(rMod.headers['content-type'], /javascript/);
+      }
+      const rTrav = await httpReq({ port, reqPath: '/__scan/panel/..%2Fmonitor.cjs' });
+      assert.equal(rTrav.status, 404);
+      const rMiss = await httpReq({ port, reqPath: '/__scan/panel/does-not-exist.js' });
+      assert.equal(rMiss.status, 404);
+
       // 5) POST /__scan/read 真实修改 rt.hits 并触发防抖落盘
       const rRead = await httpReq({
         port,

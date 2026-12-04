@@ -25,7 +25,7 @@ function extractFn(src, name) {
 }
 
 describe('核心文件语法检查', () => {
-  for (const rel of ['monitor.cjs', 'notify.cjs', 'price-memory.cjs', 'guard.cjs', 'login-manual.cjs', 'publish-announce.cjs', 'src/storage.cjs', 'src/filter.cjs', 'src/browser.cjs', 'src/scanner.cjs', 'src/server.cjs', 'panel/inject.js']) {
+  for (const rel of ['monitor.cjs', 'notify.cjs', 'price-memory.cjs', 'guard.cjs', 'login-manual.cjs', 'publish-announce.cjs', 'src/storage.cjs', 'src/filter.cjs', 'src/browser.cjs', 'src/scanner.cjs', 'src/server.cjs', 'panel/utils.js', 'panel/seller.js', 'panel/notify-ui.js', 'panel/settings.js', 'panel/list.js', 'panel/inject.js']) {
     it(rel + ' 语法无误', () => {
       execFileSync(process.execPath, ['--check', path.join(ROOT, rel)], { stdio: 'pipe' });
     });

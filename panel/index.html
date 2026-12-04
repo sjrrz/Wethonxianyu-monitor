@@ -9,6 +9,7 @@
 <link rel="icon" type="image/x-icon" href="/favicon.ico?v=1">
 <link rel="icon" type="image/png" href="/icon.png?v=1">
 <link rel="apple-touch-icon" href="/icon.png?v=1">
+<link id="__scan_css" rel="stylesheet" href="/__scan/style.css">
 <style>
   /* 独立模式的基础样式：只做最小 reset + 字体，其余全部由 inject.js 的 #__scan_panel 自带样式负责。
      注意：inject.js 里所有规则都以 #__scan_panel 开头，不依赖任何外部 CSS 框架，
@@ -36,11 +37,6 @@
    不需要去找侧边栏按钮，直接渲染全屏面板。
    同时把"面板打开"这个动作从 click 事件改成自动执行。 */
 window.__SCAN_STANDALONE = true;
-</script>
-
-<script src="/__scan/inject.js" onerror="bootFail('面板脚本加载失败（/__scan/inject.js 取不到）。请确认监控进程还在运行。')"></script>
-
-<script>
 function bootFail(msg){
   var b = document.getElementById('boot');
   if (!b) return;
@@ -49,6 +45,16 @@ function bootFail(msg){
     + '<div style="font-size:13px;line-height:1.8;max-width:520px;text-align:center">' + msg + '</div>'
     + '<div style="font-size:12px;color:#94a3b8;margin-top:10px">双击程序目录里的【闲鱼扫货监控.exe】重新启动即可。</div>';
 }
+</script>
+
+<script src="/__scan/panel/utils.js" onerror="bootFail('面板工具脚本加载失败（/__scan/panel/utils.js 取不到）。请重启监控进程。')"></script>
+<script src="/__scan/panel/seller.js" onerror="bootFail('面板商贩模块加载失败（/__scan/panel/seller.js 取不到）。请重启监控进程。')"></script>
+<script src="/__scan/panel/notify-ui.js" onerror="bootFail('面板推送模块加载失败（/__scan/panel/notify-ui.js 取不到）。请重启监控进程。')"></script>
+<script src="/__scan/panel/settings.js" onerror="bootFail('面板设置模块加载失败（/__scan/panel/settings.js 取不到）。请重启监控进程。')"></script>
+<script src="/__scan/panel/list.js" onerror="bootFail('面板列表模块加载失败（/__scan/panel/list.js 取不到）。请重启监控进程。')"></script>
+<script src="/__scan/inject.js" onerror="bootFail('面板脚本加载失败（/__scan/inject.js 取不到）。请确认监控进程还在运行。')"></script>
+
+<script>
 /* 兜底：脚本正常加载后应当在 3 秒内把 #boot 收掉（inject.js 会接管 body）。
    超时说明 inject.js 里抛错了，提示用户而不是干等着白屏。 */
 setTimeout(function(){
