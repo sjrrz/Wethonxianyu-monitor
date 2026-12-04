@@ -1748,7 +1748,7 @@ function createScanner(deps) {
         prev.scannedAt=new Date().toISOString();
         TASK_STATUS[nm]=prev;
         if(rt.tokenFail===2){
-          tokenWarn=true;
+          rt.tokenWarn=true;
           log("连续 "+rt.tokenFail+" 轮接口失败 —— 大概率是登录签名 token（_m_h5_tk）已过期。");
           log("      → 请关闭本窗口后运行【0-首次扫码登录.cmd】重新扫码登录。");
         }
@@ -1764,7 +1764,7 @@ function createScanner(deps) {
        所以这里每轮无脑调用即可，不会刷屏。失败不影响扫描主流程。 */
     try{ await checkAlerts(); }catch(e){ log("⚠ 告警检查异常: "+String(e&&e.message||e).slice(0,160)); }
     rt.writeRound=(rt.writeRound||0)+1;
-    if(freshAll.length) rt.hits=capHits([...freshAll,...hits],"新命中写入");
+    if(freshAll.length) rt.hits=capHits([...freshAll,...rt.hits],"新命中写入");
     /* 建基线时把当前在售也收进显示列表（去重、不推送、不改 read 状态）。
        分轮基线下 seededAll 每轮都有内容（待补集合里的任务每轮都 seedAll），
        所以写盘条件也要带上 seedAll 的"本轮是否有货"，否则面板补了货却没落盘。 */
@@ -1777,7 +1777,7 @@ function createScanner(deps) {
       if(add.length){
         /* 【修 BUG-S】add 放前面：以前拼在尾部，slice 恰好把刚加进去的又砍掉，却仍报「新增 N 条」。 */
         const hsBefore=rt.hits.length;
-        rt.hits=capHits([...add,...hits],"基线补货");
+        rt.hits=capHits([...add,...rt.hits],"基线补货");
         seeded=Math.max(0,rt.hits.length-hsBefore);
       }
       log("已把当前在售 "+seededAll.length+" 条收进列表（新增 "+seeded+" 条，不算新命中、不推送）");
@@ -1862,7 +1862,7 @@ function createScanner(deps) {
     /* 【网络类错误分级 2026-11-04】网络错误不算「token 连续失败」。
        断网 2 轮就说「请重新扫码」，用户照做就会反复重登 —— 重登才是真正的风控诱因。
        所以这里显式排掉 netError 的任务：断网交给 netOnly 分支，真错误才提 token。 */
-    tokenWarn = rt.tokenFail>=2 || !!(badTask&&badTask.failedRounds>=2&&!badTask.netError);
+    rt.tokenWarn = rt.tokenFail>=2 || !!(badTask&&badTask.failedRounds>=2&&!badTask.netError);
     const throttled=list.some(t=>t.throttled)||Date.now()<(throttle.until||0);
     freshInfo.perTask=list;
     /* 面板据此决定横幅颜色：true = 灰字软提示（单轮断网），false = 红字（真故障） */
@@ -1893,7 +1893,7 @@ function createScanner(deps) {
     else freshInfo.loginBad=!(freshInfo.loginUnb&&Number(freshInfo.loginStrong)>=2);
     /* 自动商贩识别结果（seller-blocklist.json 相关的候选名单）每轮重算一次 */
     updateSellerSuspects();
-    freshInfo.tokenAlert=tokenWarn;
+    freshInfo.tokenAlert=rt.tokenWarn;
     freshInfo.throttled=throttled;
     freshInfo.throttle={level:throttle.level||0,until:(throttle.until||0)>Date.now()?new Date(throttle.until).toISOString():null,
       reason:throttle.reason||"",count:throttle.count||0};
@@ -1925,7 +1925,7 @@ function createScanner(deps) {
     }
     /* note 优先级：限流 > token 过期 > 偏旧降级 > 单任务失败 > 范围窄解释 */
     if(throttled) freshInfo.note="⚠ 被平台限流（"+(throttle.reason||"请求太频")+"）：已自动放慢扫描。同条件比官方少多半就是这个原因 —— 关闭多余窗口、等几分钟即可自动恢复。";
-    else if(tokenWarn) freshInfo.note="⚠ 接口连续 "+(badTask?badTask.failedRounds:"多")+" 轮失败：登录签名 token（_m_h5_tk）大概率已过期。请关闭窗口后运行【0-首次扫码登录.cmd】重新扫码登录。";
+    else if(rt.tokenWarn) freshInfo.note="⚠ 接口连续 "+(badTask?badTask.failedRounds:"多")+" 轮失败：登录签名 token（_m_h5_tk）大概率已过期。请关闭窗口后运行【0-首次扫码登录.cmd】重新扫码登录。";
     else if(freshInfo.degraded){
       /* 降级原因来自任务级判定（绝对阈值 / 相对历史水平 / unb 缺失），这里把最具体的那条透出来，
          不要只说"偏旧"——用户需要知道是"真的旧"还是"登录掉了"，两种处理方式完全不同。 */

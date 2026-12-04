@@ -623,6 +623,7 @@ const scannerMod = createScanner({
     get netErrRounds(){ return netErrRounds; }, set netErrRounds(v){ netErrRounds=v; },
     get signFailRounds(){ return signFailRounds; }, set signFailRounds(v){ signFailRounds=v; },
     get tokenFail(){ return tokenFail; }, set tokenFail(v){ tokenFail=v; },
+    get tokenWarn(){ return tokenWarn; }, set tokenWarn(v){ tokenWarn=v; },
     get writeRound(){ return writeRound; }, set writeRound(v){ writeRound=v; },
     get holdOn(){ return holdOn; },
     get stop(){ return stop; }
@@ -714,6 +715,7 @@ const serverMod = createServer({
     get lastRoundSeeded(){ return lastRoundSeeded; },
     get lastUpdate(){ return lastUpdate; },
     get tokenFail(){ return tokenFail; },
+    get tokenWarn(){ return tokenWarn; },
     get signFailRounds(){ return signFailRounds; },
     get netErrRounds(){ return netErrRounds; },
     get stop(){ return stop; },

@@ -1026,7 +1026,7 @@ function createServer(deps) {
           }
   
           /* ③ 接口健康：token 连续失败 / 签名被拒 / 限流，三件事各有各的处理办法，别混在一起说。 */
-          if(tokenWarn||rt.tokenFail>=2) add("bad","token","接口鉴权","连续 "+rt.tokenFail+" 轮接口失败（大概率 _m_h5_tk 签名 token 过期）","双击 3-重新登录并恢复.cmd 重新扫码");
+          if(rt.tokenWarn||rt.tokenFail>=2) add("bad","token","接口鉴权","连续 "+rt.tokenFail+" 轮接口失败（大概率 _m_h5_tk 签名 token 过期）","双击 3-重新登录并恢复.cmd 重新扫码");
           else if(rt.signFailRounds>0) add("warn","token","接口鉴权","签名被拒 "+rt.signFailRounds+" 轮（FAIL_SYS_ILLEGAL_ACCESS）","通常下一轮会自愈；连续出现就重新扫码");
           /* 【网络类错误分级 2026-11-04】断网单独一条，别混进「接口鉴权」 */
           if(rt.netErrRounds>0) add("warn","net","网络","已经连续 "+rt.netErrRounds+" 轮连不上网（断网/睡眠/切网）","网络恢复后会自动继续，不用重新登录");
@@ -1122,7 +1122,7 @@ function createServer(deps) {
             ok:true, rank:rank, summary:summary, at:new Date().toISOString(),
             uptimeSec:Math.round((now-bootAt)/1000),
             roundNo:rt.roundNo, items:items,
-            raw:{ loginUnb:unb, loginStrong:strong, loginBad:loginBad, tokenFail:rt.tokenFail, tokenWarn:tokenWarn,
+            raw:{ loginUnb:unb, loginStrong:strong, loginBad:loginBad, tokenFail:rt.tokenFail, tokenWarn:rt.tokenWarn,
                   signFailRounds:rt.signFailRounds, loginLevel:freshInfo.loginLevel||null, loginWhy:freshInfo.loginWhy||"",
                   loginSessMarks:(freshInfo.loginSessMarks!=null?freshInfo.loginSessMarks:null),
                   throttle:{level:throttle.level,until:throttle.until,reason:throttle.reason},

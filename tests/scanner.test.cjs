@@ -52,6 +52,7 @@ function makeTempScanner(extra) {
       get netErrRounds() { return 0; }, set netErrRounds(_v) {},
       get signFailRounds() { return 0; }, set signFailRounds(_v) {},
       get tokenFail() { return 0; }, set tokenFail(_v) {},
+      get tokenWarn() { return false; }, set tokenWarn(_v) {},
       get writeRound() { return 0; }, set writeRound(_v) {},
       get holdOn() { return false; },
       get stop() { return false; }
@@ -185,6 +186,116 @@ describe('src/scanner.cjs · 推送配置掩码、合并与商贩名单管理', 
       assert.equal(env.seen.expired_noise, undefined);
     } finally {
       env.cleanup();
+    }
+  });
+
+  it('scanOnce 完整跑通一轮（抓取→过滤→入库→publishFreshInfo→无未定义变量异常）', async () => {
+    const now = Date.now();
+    let tokenWarnVal = false;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xy-scanonce-test-'));
+    const st = createStorage({ dataDir: dir, silentConsole: true });
+    let hits = [];
+    const seen = {};
+    const freshInfo = { loginUnb: '12345', loginBad: false };
+    const cfg = {
+      tasks: [{ name: '测试任务', keyword: '显卡', enabled: true, rowsPerPage: 30 }],
+      maxPages: 1,
+      incrementalPages: 1,
+      deepSweep: false,
+      freshMaxAgeHours: 24,
+      showExistingOnFirstRun: true,
+      notify: { enabled: false }
+    };
+    const scanner = createScanner({
+      DATA: dir,
+      DESCCF: path.join(dir, 'desc-cache.json'),
+      HITSF: path.join(dir, 'hits.json'),
+      SEENF: path.join(dir, 'seen.json'),
+      WORDF: path.join(dir, 'word-hits.json'),
+      CATALOG: { quickFilters: [], sorts: [], priceSorts: [] },
+      TASK_STATUS: {},
+      cfg,
+      freshInfo,
+      bstate: { pageMeta: { rows: 1, requested: 30, declared: 1 }, lastSearchMeta: { rows: 1, requested: 30, declared: 1 }, staleRounds: 0, sessionRebuilds: 0 },
+      throttle: { level: 0, until: 0, reason: '', count: 0 },
+      seen,
+      descCache: {},
+      notifyLayer,
+      priceMemory,
+      rt: {
+        get baselineDone() { return true; }, set baselineDone(_v) {},
+        get hits() { return hits; }, set hits(v) { hits = v; },
+        get lastUpdate() { return ''; }, set lastUpdate(_v) {},
+        get netErrRounds() { return 0; }, set netErrRounds(_v) {},
+        get signFailRounds() { return 0; }, set signFailRounds(_v) {},
+        get tokenFail() { return 0; }, set tokenFail(_v) {},
+        get tokenWarn() { return tokenWarnVal; }, set tokenWarn(v) { tokenWarnVal = v; },
+        get writeRound() { return 0; }, set writeRound(_v) {},
+        get holdOn() { return false; },
+        get stop() { return false; }
+      },
+      log: () => {},
+      readJSON: st.readJSON,
+      writeJSON: st.writeJSON,
+      capHits: st.capHits,
+      parsePublishAt: st.parsePublishAt,
+      publishMsOf: st.publishMsOf,
+      sleep: async () => {},
+      nap: async () => {},
+      isNetErr: () => false,
+      netErrBrief: (m) => String(m || ''),
+      holdSet: () => {},
+      withPageLock: (_l, fn) => fn(),
+      ensurePage: async () => null,
+      callSearch: async () => ([{
+        itemId: 'gpu_1',
+        task: '测试任务',
+        keyword: '显卡',
+        title: 'RTX4070 自用九九新',
+        price: 3200,
+        priceText: '¥3200',
+        area: '桂林',
+        seller: '个人卖家',
+        sellerId: 'u_1',
+        publishTime: now - 120000,
+        publishTimeAdjusted: now - 120000,
+        publishAt: st.fmtPublishAt(now - 120000),
+        ageMinutes: 2,
+        url: 'https://www.goofish.com/item?id=gpu_1',
+        foundAt: new Date(now).toISOString()
+      }]),
+      getDesc: async () => null,
+      saveCookies: async () => 0,
+      checkLogin: async () => {},
+      closeBrowserQuiet: async () => {},
+      bringPageToFront: async () => {},
+      screenshotPage: async () => false,
+      pageLooksChallenged: async () => false,
+      detectShortfall: () => null,
+      detectShortfallForBaseline: () => null,
+      localFilter: () => true,
+      blockWordsOf: () => [],
+      computeSellerSuspects: () => [],
+      sellerIntroLooksShop: () => false,
+      sellerNameLooksShop: () => false,
+      resetDropStats: () => {},
+      dropStatsLine: () => '',
+      dropPassLine: () => '',
+      noteWordHit: () => {},
+      pruneWordHits: () => {},
+      getWordHits: () => ({}),
+      setSellerBlockSilent: () => {},
+      getSellerBlockSilentCount: () => 0
+    });
+    try {
+      const res = await scanner.scanOnce();
+      assert.equal(res.fresh, 1);
+      assert.equal(hits.length, 1);
+      assert.equal(hits[0].itemId, 'gpu_1');
+      assert.equal(tokenWarnVal, false);
+      assert.equal(freshInfo.tokenAlert, false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

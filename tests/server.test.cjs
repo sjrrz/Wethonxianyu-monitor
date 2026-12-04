@@ -113,6 +113,7 @@ describe('src/server.cjs · 真实本地 HTTP 路由集成测试', () => {
         get lastRoundSeeded() { return 0; },
         get lastUpdate() { return new Date().toISOString(); },
         get tokenFail() { return 0; },
+        get tokenWarn() { return false; },
         get signFailRounds() { return 0; },
         get netErrRounds() { return 0; },
         get stop() { return false; },
@@ -185,7 +186,18 @@ describe('src/server.cjs · 真实本地 HTTP 路由集成测试', () => {
       const r304 = await httpReq({ port, reqPath: '/__scan/hits.json', headers: { 'if-none-match': rHits.headers.etag } });
       assert.equal(r304.status, 304);
 
-      // 4) POST /__scan/read 真实修改 rt.hits 并触发防抖落盘
+      // 4) GET /__scan/selfcheck & /__scan/config 真实调用不报 500
+      const rSelf = await httpReq({ port, reqPath: '/__scan/selfcheck' });
+      assert.equal(rSelf.status, 200);
+      const selfJson = JSON.parse(rSelf.text);
+      assert.equal(selfJson.ok, true);
+      assert.ok(['ok', 'warn', 'bad'].includes(selfJson.rank));
+
+      const rCfg = await httpReq({ port, reqPath: '/__scan/config' });
+      assert.equal(rCfg.status, 200);
+      assert.ok(Array.isArray(JSON.parse(rCfg.text).tasks));
+
+      // 5) POST /__scan/read 真实修改 rt.hits 并触发防抖落盘
       const rRead = await httpReq({
         port,
         method: 'POST',
