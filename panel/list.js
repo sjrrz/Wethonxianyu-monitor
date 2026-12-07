@@ -9,6 +9,7 @@
     var TW_OPTS = deps.TW_OPTS;
     var clockState = deps.clockState;
     var esc = deps.esc;
+    var safeHttpUrl = deps.safeHttpUrl || function (u) { return /^https?:\/\//i.test(String(u || '').trim()) ? String(u).trim() : '#'; };
     var fmt = deps.fmt;
     var agoText = deps.agoText;
     var parsePublishAt = deps.parsePublishAt;
@@ -143,6 +144,8 @@
       if (hbar && htxt) {
         if (holdOn) {
           hbar.style.display = 'block';
+          hbar.style.background = '';
+          hbar.style.borderColor = '';
           htxt.innerHTML = '⏸ <b>待命中</b> · 浏览器和登录态已就绪，本次启动还<b>没有发出任何搜索请求</b>'
             + (holdMin ? '（已待命 ' + holdMin + ' 分钟）' : '')
             + '<button class="hb-btn" id="__scan_hold_go">▶ 现在开始监控</button>';
@@ -379,7 +382,7 @@
              所以不删它（偶尔能反推平台侧的粒度），只加前缀标明它是采集时的快照。 */
           + (x.relTime ? ' · <span style="color:#c7c7cc">采集时平台显示' + esc(x.relTime) + '</span>' : '') + '</div>'
           + '<div style="margin-top:8px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">'
-          + '<a href="' + esc(x.url) + '" target="_blank" data-open="' + esc(x.itemId) + '" style="color:#007aff;font-size:12px;font-weight:600;text-decoration:none">打开商品 →</a>'
+          + '<a href="' + esc(safeHttpUrl(x.url)) + '" target="_blank" rel="noopener noreferrer" data-open="' + esc(x.itemId) + '" style="color:#007aff;font-size:12px;font-weight:600;text-decoration:none">打开商品 →</a>'
           + '<span data-read="' + esc(x.itemId) + '" style="color:#ff3b30;font-size:12px;cursor:pointer;font-weight:600">标记看过（移除）</span>'
           + (x.read
             ? '<span data-unread="' + esc(x.itemId) + '" style="color:#8e8e93;font-size:12px;cursor:pointer">恢复未读</span>'
@@ -391,50 +394,59 @@
           + '</div>'
           + '</div></div>';
       }).join('');
-      v.querySelectorAll('[data-open]').forEach(function (el2) {
-        el2.addEventListener('click', function () {
-          var id = el2.getAttribute('data-open');
-          if (!id) return;
-          /* 点开链接 → 只置灰（read），不 hidden，商品原地留着 */
-          fetch('/__scan/read', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({ itemId:id }) })
-            .then(function () { setTimeout(loadHits, 400); }).catch(function(){});
+      /* 统一事件委托：无论列表渲染 50 条还是 3000 条，只挂 1 个点击监听，降低内存占用与重绘耗时 */
+      v.__scanListItems = items;
+      if (!v.__scanListDelegated) {
+        v.__scanListDelegated = true;
+        v.addEventListener('click', function (ev) {
+          var t = ev.target;
+          if (!t || !t.closest) return;
+          var openEl = t.closest('[data-open]');
+          if (openEl && v.contains(openEl)) {
+            var oid = openEl.getAttribute('data-open');
+            if (!oid) return;
+            /* 点开链接 → 只置灰（read），不 hidden，商品原地留着 */
+            fetch('/__scan/read', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({ itemId:oid }) })
+              .then(function () { setTimeout(loadHits, 400); }).catch(function(){});
+            return;
+          }
+          var readEl = t.closest('[data-read]');
+          if (readEl && v.contains(readEl)) {
+            var rid = readEl.getAttribute('data-read');
+            if (!rid) return;
+            var curList = v.__scanListItems || [];
+            var cur = curList.filter(function (a) { return a.itemId === rid; })[0] || { itemId: rid, title: '' };
+            fetch('/__scan/hide', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({ itemId:rid }) })
+              .then(function () { showUndo(cur); setTimeout(loadHits, 400); }).catch(function(){});
+            return;
+          }
+          var unreadEl = t.closest('[data-unread]');
+          if (unreadEl && v.contains(unreadEl)) {
+            var uid = unreadEl.getAttribute('data-unread');
+            if (!uid) return;
+            fetch('/__scan/unread', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({ itemId:uid }) })
+              .then(function (r) { return r.json(); })
+              .then(function (j) { toast(j && j.ok ? '已恢复为没看过' : '恢复失败'); loadHits(); })
+              .catch(function (e) { toast('恢复失败：' + e.message); });
+            return;
+          }
+          /* 卡片上「屏蔽此卖家」：看到就点，立刻生效。
+             优先用 seller_id（可靠）；id 缺失时退回昵称（monitor 侧同样有昵称兜底）。 */
+          var sbEl = t.closest('[data-sbname]');
+          if (sbEl && v.contains(sbEl)) {
+            var name = sbEl.getAttribute('data-sbname');
+            var sid = sbEl.getAttribute('data-sbid');
+            var rate = sbEl.getAttribute('data-sbrate');
+            var deals = Number(sbEl.getAttribute('data-sbdeals') || 0);
+            if (!confirm('屏蔽卖家「' + name + '」？\n\n以后他的商品不会再进列表，已进来的会当场撤掉。\n以后想放出来，在顶部「查看/解除屏蔽名单」里解除。')) return;
+            fetch('/__scan/sellerblock', { method:'POST', headers:{'content-type':'application/json'},
+                body: JSON.stringify({ block: [{ sellerId: sid || ('nick:' + name), name: name, rate: rate, deals: deals }] }) })
+              .then(function (r) { return r.json(); })
+              .then(function (j) { toast(j && j.ok ? ('已屏蔽「' + name + '」，撤掉 ' + (j.dropped || 0) + ' 条') : '屏蔽失败'); loadHits(); })
+              .catch(function (e) { toast('屏蔽失败：' + e.message); });
+          }
         });
-      });
-      v.querySelectorAll('[data-read]').forEach(function (el2) {
-        el2.addEventListener('click', function () {
-          var id = el2.getAttribute('data-read');
-          if (!id) return;
-          var cur = items.filter(function (a) { return a.itemId === id; })[0] || { itemId: id, title: '' };
-          fetch('/__scan/hide', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({ itemId:id }) })
-            .then(function () { showUndo(cur); setTimeout(loadHits, 400); }).catch(function(){});
-        });
-      });
-      v.querySelectorAll('[data-unread]').forEach(function (el2) {
-        el2.addEventListener('click', function () {
-          var id = el2.getAttribute('data-unread');
-          if (!id) return;
-          fetch('/__scan/unread', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({ itemId:id }) })
-            .then(function (r) { return r.json(); })
-            .then(function (j) { toast(j && j.ok ? '已恢复为没看过' : '恢复失败'); loadHits(); })
-            .catch(function (e) { toast('恢复失败：' + e.message); });
-        });
-      });
-      /* 卡片上「屏蔽此卖家」：看到就点，立刻生效。
-         优先用 seller_id（可靠）；id 缺失时退回昵称（monitor 侧同样有昵称兜底）。 */
-      v.querySelectorAll('[data-sbname]').forEach(function (el2) {
-        el2.addEventListener('click', function () {
-          var name = el2.getAttribute('data-sbname');
-          var sid = el2.getAttribute('data-sbid');
-          var rate = el2.getAttribute('data-sbrate');
-          var deals = Number(el2.getAttribute('data-sbdeals') || 0);
-          if (!confirm('屏蔽卖家「' + name + '」？\n\n以后他的商品不会再进列表，已进来的会当场撤掉。\n以后想放出来，在顶部「查看/解除屏蔽名单」里解除。')) return;
-          fetch('/__scan/sellerblock', { method:'POST', headers:{'content-type':'application/json'},
-              body: JSON.stringify({ block: [{ sellerId: sid || ('nick:' + name), name: name, rate: rate, deals: deals }] }) })
-            .then(function (r) { return r.json(); })
-            .then(function (j) { toast(j && j.ok ? ('已屏蔽「' + name + '」，撤掉 ' + (j.dropped || 0) + ' 条') : '屏蔽失败'); loadHits(); })
-            .catch(function (e) { toast('屏蔽失败：' + e.message); });
-        });
-      });
+      }
     }).catch(function (e) {
       v.innerHTML = '<div class="fr" style="color:#ff3b30">读取失败：' + esc(e.message) + '</div>';
       /* 【修 BUG-P2：连不上监控进程时，徽标会永远卡在"登录状态读取中…"】

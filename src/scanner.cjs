@@ -215,7 +215,33 @@ function createScanner(deps) {
   let sellerProfiles=readJSON(SPROF,{});   /* { sellerId:{items,rates,lvl,bq,intro,at} } */
   const SPROF_TTL=7*86400000;              /* 主页数据一周内复用，商贩不会突然变成个人 */
   const SPROF_GAP=1500;                    /* 实测安全间隔，再快就被成段挡回 */
-  function sellerProfileSave(){ writeJSON(SPROF,sellerProfiles); }
+  const SPROF_MAX=8000;                    /* 档案容量上限：防止长期运行无限膨胀；超限时优先保留屏蔽名单和当前命中里的卖家 */
+  function pruneSellerProfiles(maxEntries){
+    const limit=Math.max(100,Number(maxEntries||SPROF_MAX));
+    const keys=Object.keys(sellerProfiles);
+    if(keys.length<=limit) return 0;
+    const keep={};
+    for(const k in sellerBlocklist) keep[k]=1;
+    for(const h of (rt.hits||[])){ if(h&&h.sellerId) keep[String(h.sellerId)]=1; }
+    const evictable=[];
+    for(const k of keys){
+      if(keep[k]) continue;
+      evictable.push({ k, at: Number((sellerProfiles[k]&&sellerProfiles[k].at)||0) });
+    }
+    evictable.sort(function(a,b){ return a.at-b.at; });
+    const needDrop=keys.length-limit;
+    let dropped=0;
+    for(let i=0;i<evictable.length&&dropped<needDrop;i++){
+      delete sellerProfiles[evictable[i].k];
+      dropped++;
+    }
+    return dropped;
+  }
+  function sellerProfileSave(){
+    const dropped=pruneSellerProfiles(SPROF_MAX);
+    if(dropped>0) log("   [主页信号] 卖家档案超过 "+SPROF_MAX+" 条上限，已自动淘汰最久未见的 "+dropped+" 条（已屏蔽和列表内卖家完整保留）");
+    writeJSON(SPROF,sellerProfiles);
+  }
   /* 挑出「需要去查主页」的卖家：没缓存、或缓存超过 7 天。 */
   function sellerProfileNeed(sids){
     const now=Date.now();
@@ -1975,17 +2001,20 @@ function createScanner(deps) {
        {"status":"ok"} 或读不到 / 格式错                             → 当正常
      设计要点：① fetch 失败静默当未知，绝不误报；② 按 updatedAt 去重，同一条不重复弹/重复推；
      ③ 只停不自动恢复（恢复后仍保持待命，由用户自己点「开始监控」）；④ 内部时间节流，几小时才查一次。 */
-  const REMOTE_STATUS_URL=(typeof cfg.remoteStatusUrl==="string"&&cfg.remoteStatusUrl.trim())?cfg.remoteStatusUrl.trim():"";
+  function getRemoteStatusUrl(){
+    return (typeof cfg.remoteStatusUrl==="string"&&cfg.remoteStatusUrl.trim())?cfg.remoteStatusUrl.trim():"";
+  }
   let remoteStatus=null;      /* {status,title,detail,updatedAt,checkedAt}，null=从未读到有效文件 */
   let remoteLastCheck=0;
   const REMOTE_CHECK_INTERVAL=3*3600*1000;   /* 3 小时查一次 */
   async function checkRemoteStatus(force){
-    if(!REMOTE_STATUS_URL) return;
+    const url=getRemoteStatusUrl();
+    if(!url){ remoteStatus=null; return; }
     if(!force && (Date.now()-remoteLastCheck)<REMOTE_CHECK_INTERVAL) return;
     remoteLastCheck=Date.now();
     let js=null;
     try{
-      const r=await fetch(REMOTE_STATUS_URL,{signal:AbortSignal.timeout(8000),headers:{"cache-control":"no-cache"}});
+      const r=await fetch(url,{signal:AbortSignal.timeout(8000),headers:{"cache-control":"no-cache"}});
       if(r.status!==200) return;
       js=await r.json();
     }catch(e){ return; }   /* 网络/解析失败：当未知，不动现有状态 */
@@ -2136,6 +2165,7 @@ function createScanner(deps) {
     sellerBlocked,
     sellerBlockAdd,
     sellerBlockDel,
+    pruneSellerProfiles,
     probeSellerProfilesRound,
     updateSellerSuspects,
     descPass,

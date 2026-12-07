@@ -8,6 +8,7 @@ const {
   goofishTokenRaw,
   loginDetailOf,
   buildRequest,
+  replacePostDataJson,
   detectShortfallFromMeta,
   detectShortfallForBaseline
 } = require('../src/browser.cjs');
@@ -108,5 +109,17 @@ describe('src/browser.cjs · 搜索请求构造与少返判定', () => {
     assert.equal(r2, 'err2');
     assert.equal(r3, 'ok3');
     assert.deepEqual(order, ['s1', 'e1', 's2', 's3']);
+  });
+
+  it('replacePostDataJson 仅替换 data 段并原样保留 bx-ua / bx-umidtoken 风控令牌', () => {
+    const orig = 'bx-ua=abc123&data=%7B%22itemId%22%3A%221%22%7D&bx-umidtoken=tok_xyz';
+    const next = replacePostDataJson(orig, '{"itemId":"999"}');
+    assert.ok(next.includes('bx-ua=abc123'), '应保留 bx-ua');
+    assert.ok(next.includes('bx-umidtoken=tok_xyz'), '应保留 bx-umidtoken');
+    assert.ok(next.includes('data=' + encodeURIComponent('{"itemId":"999"}')), '应替换为新 data');
+
+    const noData = 'bx-ua=only';
+    const added = replacePostDataJson(noData, '{"x":1}');
+    assert.equal(added, 'data=' + encodeURIComponent('{"x":1}') + '&bx-ua=only');
   });
 });

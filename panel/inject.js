@@ -49,6 +49,7 @@
 
   var twLabelOf = U.twLabelOf;
   var esc = U.esc;
+  var safeHttpUrl = U.safeHttpUrl;
   var grpWrap = U.grpWrap;
   var fmt = U.fmt;
   var agoText = U.agoText;
@@ -86,6 +87,7 @@
   var sellerMod = ns.createSeller({
     state: state,
     esc: esc,
+    safeHttpUrl: safeHttpUrl,
     spTime: spTime,
     toast: toast,
     loadHits: loadHits
@@ -119,6 +121,7 @@
     TW_OPTS: TW_OPTS,
     clockState: clockState,
     esc: esc,
+    safeHttpUrl: safeHttpUrl,
     fmt: fmt,
     agoText: agoText,
     parsePublishAt: parsePublishAt,
@@ -266,7 +269,13 @@
        手机扫完 → 每 2.5s 轮询 /__scan/qrstatus，一旦 unb 出现就：
          monitor 把新 cookie 写进 cookies.json + addCookies 到正在跑的浏览器 → 立刻恢复，不重启。
        轮询有上限（约 3 分钟）；超时就提示换一张码或改用浏览器窗口登录。 */
-    var qrTimer = null, qrTries = 0;
+    var qrTimer = null, qrTries = 0, qrBlobUrl = null;
+    function qrRevokeBlob() {
+      if (qrBlobUrl) {
+        try { URL.revokeObjectURL(qrBlobUrl); } catch (e) {}
+        qrBlobUrl = null;
+      }
+    }
     function qrStop() { if (qrTimer) { clearInterval(qrTimer); qrTimer = null; } }
     function qrShow(on) {
       var box = document.getElementById('__scan_qrbox');
@@ -298,7 +307,9 @@
         });
       }).then(function (blob) {
         if (!blob) return;
-        if (img) img.src = URL.createObjectURL(blob);
+        qrRevokeBlob();
+        qrBlobUrl = URL.createObjectURL(blob);
+        if (img) img.src = qrBlobUrl;
         qrSetStatus('二维码已生成，用手机闲鱼扫一下（这页会自动检测）');
         qrWait();
       }).catch(function (e) {
@@ -333,6 +344,7 @@
     }
     function qrDone(msg) {
       qrStop();
+      qrRevokeBlob();
       qrShow(false);
       qrSetStatus('');
       qrErr('');
@@ -341,7 +353,7 @@
     }
     /* 收起二维码 + 通知服务端关掉后台登录页（不关会一直占着一个浏览器进程） */
     function qrClose() {
-      qrStop(); qrShow(false);
+      qrStop(); qrRevokeBlob(); qrShow(false);
       fetch('/__scan/qrclose', { method: 'POST' }).catch(function () {});
     }
     var btnRelogin = el.querySelector('#__scan_relogin');

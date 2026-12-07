@@ -92,10 +92,15 @@ test.describe("panel/utils.js · 纯工具函数", () => {
   loadPanelScripts(sb, ["utils.js"]);
   const U = sb.__SCAN_PANEL.utils;
 
-  test("esc 完整转义 HTML 特殊字符，防 XSS 注入", () => {
+  test("esc 与 safeHttpUrl 完整转义 HTML 并阻断非 http/https 协议", () => {
     assert.equal(U.esc('<img src=x onerror="alert(1)">\'&'), '&lt;img src=x onerror=&quot;alert(1)&quot;&gt;&#39;&amp;');
     assert.equal(U.esc(null), "");
     assert.equal(U.esc(undefined), "");
+    assert.equal(U.safeHttpUrl("https://www.goofish.com/item?id=1"), "https://www.goofish.com/item?id=1");
+    assert.equal(U.safeHttpUrl("http://example.com/a"), "http://example.com/a");
+    assert.equal(U.safeHttpUrl("javascript:alert(1)"), "#");
+    assert.equal(U.safeHttpUrl("data:text/html,hi"), "#");
+    assert.equal(U.safeHttpUrl(""), "#");
   });
 
   test("parsePublishAt 与 publishMsOf 兼容补零/不补零/ISO 时区并拒绝越界日期", () => {

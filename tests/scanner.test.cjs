@@ -298,4 +298,28 @@ describe('src/scanner.cjs · 推送配置掩码、合并与商贩名单管理', 
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('pruneSellerProfiles 超上限时按最旧淘汰，且绝对保护已屏蔽与列表内卖家', () => {
+    const { scanner, dir } = makeTempScanner({
+      hits: [{ itemId: 'h1', sellerId: 'in_hit' }]
+    });
+    try {
+      scanner.sellerBlockAdd([{ sellerId: 'in_block', name: '已屏蔽卖家' }]);
+      // 塞入 120 个卖家档案：in_hit / in_block 时间戳最旧，其余 118 个按时间递增
+      scanner.sellerProfiles.in_hit = { items: 5, at: 1 };
+      scanner.sellerProfiles.in_block = { items: 80, at: 2 };
+      for (let i = 0; i < 118; i++) {
+        scanner.sellerProfiles['old_' + i] = { items: 1, at: 1000 + i };
+      }
+      const dropped = scanner.pruneSellerProfiles(100);
+      assert.equal(dropped, 20);
+      assert.equal(Object.keys(scanner.sellerProfiles).length, 100);
+      assert.ok(scanner.sellerProfiles.in_hit, '当前命中里的卖家档案不可被淘汰');
+      assert.ok(scanner.sellerProfiles.in_block, '已屏蔽名单里的卖家档案不可被淘汰');
+      assert.equal(scanner.sellerProfiles.old_0, undefined, '最旧的未受保护档案应被淘汰');
+      assert.ok(scanner.sellerProfiles.old_117, '最新的档案应保留');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

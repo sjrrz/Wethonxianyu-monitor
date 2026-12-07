@@ -5,6 +5,11 @@
   var twLabelOf = function (h) { return h === 0 ? '全部' : (h + '小时'); };
 
   var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); };
+  /* 仅放行 http/https 外链，防止异常数据注入 javascript: 等危险协议 */
+  var safeHttpUrl = function (u) {
+    var s = String(u == null ? '' : u).trim();
+    return /^https?:\/\//i.test(s) ? s : '#';
+  };
   /* 折叠块（按钮点开才显示内容）：gid 唯一标识，title 是按钮文字，body 是展开内容 HTML。
      供 taskForm 与 renderFilter（全局卡片）共用，wireGroups 统一接线。 */
   var grpWrap = function (gid, title, body, open) {
@@ -173,6 +178,7 @@
   ns.utils = {
     twLabelOf: twLabelOf,
     esc: esc,
+    safeHttpUrl: safeHttpUrl,
     grpWrap: grpWrap,
     fmt: fmt,
     agoText: agoText,

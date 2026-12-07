@@ -5,6 +5,7 @@
   ns.createSeller = function createSeller(deps) {
     var state = deps.state;
     var esc = deps.esc;
+    var safeHttpUrl = deps.safeHttpUrl || function (u) { return /^https?:\/\//i.test(String(u || '').trim()) ? String(u).trim() : '#'; };
     var spTime = deps.spTime;
     var toast = deps.toast;
     var loadHits = deps.loadHits;
@@ -161,7 +162,9 @@
         };
         var btnUnAll = document.getElementById('__scan_sb_un_all');
         var btnUnNone = document.getElementById('__scan_sb_un_none');
-        if (btnUnAll) btnUnAll.onclick = function () { unBoxes().forEach(function (c) { c.checked = true; }); unRefresh(); };
+        var unVisible = function (c) { var it = c.closest('.sb-item'); return !it || !it.classList.contains('hide'); };
+        /* 「全选」只勾当前搜索可见的项，避免筛出一个卖家后点全选却误放整份名单 */
+        if (btnUnAll) btnUnAll.onclick = function () { unBoxes().forEach(function (c) { if (unVisible(c)) c.checked = true; }); unRefresh(); };
         if (btnUnNone) btnUnNone.onclick = function () { unBoxes().forEach(function (c) { c.checked = false; }); unRefresh(); };
         document.getElementById('__scan_sb_un').onclick = function () {
           var picked = [];
@@ -298,8 +301,8 @@
       } else {
         h.push('<div class="sp-grid">');
         list.forEach(function (x) {
-          var url = x.url || (x.itemId ? ('https://www.goofish.com/item?id=' + encodeURIComponent(x.itemId)) : '');
-          h.push('<a class="sp-card" href="' + esc(url) + '" target="_blank" rel="noopener">'
+          var url = safeHttpUrl(x.url || (x.itemId ? ('https://www.goofish.com/item?id=' + encodeURIComponent(x.itemId)) : ''));
+          h.push('<a class="sp-card" href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">'
             + '<div class="ph">' + (x.pic ? '<img loading="lazy" src="' + esc(x.pic) + '" alt="">' : '') + '</div>'
             + '<div class="tt" title="' + esc(x.title || '') + '">' + esc(x.title || '') + '</div>'
             + '<div class="pp"><b>' + esc(x.priceText || (x.price != null ? ('¥' + x.price) : '面议')) + '</b>'

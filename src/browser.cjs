@@ -162,6 +162,18 @@ function detectShortfallForBaseline(pageMetas, gotTotal) {
   return null;
 }
 
+/* 仅替换 form-urlencoded 请求体中的 data=... 段，原样保留 bx-ua / bx-umidtoken 等风控令牌 */
+function replacePostDataJson(pd, nd) {
+  const segs = String(pd || '').split('&').filter(Boolean);
+  let hit = false;
+  const keep = segs.map(function (sg) {
+    if (sg.slice(0, 5) === 'data=') { hit = true; return 'data=' + encodeURIComponent(nd); }
+    return sg;
+  });
+  if (!hit) keep.unshift('data=' + encodeURIComponent(nd));
+  return keep.join('&');
+}
+
 function createBrowser(deps) {
   const d = deps || {};
   const chromium = d.chromium;
@@ -583,15 +595,8 @@ function createBrowser(deps) {
             const cs = await state.ctx.cookies();
             const token = goofishTokenOf(cs);
             if (token && t) u.searchParams.set('sign', md5(token + '&' + t + '&' + APPKEY + '&' + nd));
-            const segs = String(pd || '').split('&');
-            let hit = false;
-            const keep = segs.map(function (sg) {
-              if (sg.slice(0, 5) === 'data=') { hit = true; return 'data=' + encodeURIComponent(nd); }
-              return sg;
-            });
-            if (!hit) keep.unshift('data=' + encodeURIComponent(nd));
-            const newPd = keep.join('&');
-            const bxNames = keep.filter(function (sg) { return /^bx[-_]/.test(sg); }).map(function (sg) { return sg.split('=')[0]; });
+            const newPd = replacePostDataJson(pd, nd);
+            const bxNames = newPd.split('&').filter(function (sg) { return /^bx[-_]/.test(sg); }).map(function (sg) { return sg.split('=')[0]; });
             if (!bxNames.length) log('警告：原始请求不含 bx-* 风控令牌，返回结果可能被风控降级');
             return route.continue({ url: u.toString(), postData: newPd });
           }
@@ -738,7 +743,7 @@ function createBrowser(deps) {
           const cs = await state.ctx.cookies();
           const token = goofishTokenOf(cs);
           if (token && t) u.searchParams.set('sign', md5(token + '&' + t + '&' + APPKEY + '&' + nd));
-          return route.continue({ url: u.toString(), postData: 'data=' + encodeURIComponent(nd) });
+          return route.continue({ url: u.toString(), postData: replacePostDataJson(pd, nd) });
         }
       } catch (e) {}
       return route.continue();
@@ -849,6 +854,7 @@ module.exports = {
   goofishTokenRaw,
   loginDetailOf,
   buildRequest,
+  replacePostDataJson,
   detectShortfallFromMeta,
   detectShortfallForBaseline
 };
