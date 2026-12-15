@@ -864,9 +864,11 @@ function seedThrottleFromLog(){
        ② 验证通过后【延迟 60s 再发请求】：刚过验证立刻扫等于立刻又触发风控
        ③ 全程不退出进程 —— 旧版这里会 continue 到轮末，若 meanwhile 抛错就整个没了 */
     if(bstate.manualVerify){
+      const challengedNow=await pageLooksChallenged();
+      if(challengedNow) bstate.manualVerifySawChallenge=true;
       /* 至少让用户有 120s 的操作窗口，再判断验证是否通过 */
       const elapsed=Date.now()-(bstate.manualVerifyAt||Date.now());
-      if(elapsed<120000&&(await pageLooksChallenged())){
+      if(elapsed<120000&&challengedNow){
         const left=Math.ceil((120000-elapsed)/1000);
         log("人工验证等待中：请在浏览器窗口完成验证（还需等待最多 "+left+"s 后自动检测）…");
         nextScanAt=new Date(Date.now()+30000).toISOString();
@@ -874,9 +876,10 @@ function seedThrottleFromLog(){
         if(stop) break;
         continue;
       }
-      if(!(await pageLooksChallenged())){
+      if(!challengedNow){
+        const sawChallenge=!!bstate.manualVerifySawChallenge;
         bstate.manualVerify=false;
-        log("验证页已消失 → 验证通过。为避免刚过验证又触发风控，静默 60s 后恢复扫描。");
+        bstate.manualVerifySawChallenge=false;
         /* 之前为了过验证切成了可见窗口，这里自动收起，回到无窗口模式 */
         if(bstate.VISIBLE_OVERRIDE){
           bstate.VISIBLE_OVERRIDE=false;
@@ -884,11 +887,17 @@ function seedThrottleFromLog(){
           await closeBrowserQuiet();
           log("         已收回可见窗口，恢复无窗口模式（下一轮自动重开）。");
         }
-        /* 验证刚通过就立刻请求 = 立刻又被挤爆。必须冷却一段。 */
-        throttle.until=Math.max(throttle.until||0,Date.now()+60000);
-        throttle.reason="验证刚通过，冷却 60s";
-        nextScanAt=new Date(Date.now()+60000).toISOString();
-        await nap(60000);
+        if(sawChallenge){
+          log("验证页已消失 → 验证通过。为避免刚过验证又触发风控，静默 60s 后恢复扫描。");
+          /* 用户真的在可见窗口过掉了滑块 → 无需再死等 15 分钟，冷却 60s 后平稳恢复 */
+          throttle.until=Date.now()+60000;
+          throttle.level=0;
+          throttle.reason="验证刚通过，冷却 60s";
+          nextScanAt=new Date(Date.now()+60000).toISOString();
+          await nap(60000);
+        }else{
+          log("可见窗口未弹出滑块（属纯频率限流，非人工验证），继续走完整冷却期。");
+        }
         if(stop) break;
         continue;
       }else{
@@ -913,11 +922,13 @@ function seedThrottleFromLog(){
     /* 把本轮结果记下来给「体检」用：成功/异常都要留痕，否则面板只能显示"最后一轮很久以前"，
        分不清是"卡住了"还是"每轮都报错"。 */
     lastRoundAt=Date.now();
+    let lastRoundPages=0;
     try{
       const r=await scanOnce();
       lastRoundErr="";
       lastRoundFresh=(r&&Number(r.fresh))||0;
       lastRoundSeeded=(r&&Number(r.seeded))||0;
+      lastRoundPages=(r&&Number(r.pagesFetched))||0;
     }catch(e){
       lastRoundErr=String((e&&e.message)||e).slice(0,300);
       log("本轮异常: "+e.message);
@@ -956,10 +967,18 @@ function seedThrottleFromLog(){
     /* 扫完之后补查卖家主页（第三路商贩信号）。
        放在这里而不是 scanOnce 里面，是因为它要单独占 page、不能被扫描的等待打断；
        而且它自带限速和连败退避，出问题也只会跳过，不影响主流程。
-       限流冷却期内不查 —— 那会儿本来就跟风控贴着，别再去加码。 */
+       限流冷却期内不查 —— 那会儿本来就跟风控贴着，别再去加码。
+       【2026-12-15 削峰】空窗补抓或基线轮已连续翻了 >=3 页时，跳过本轮卖家主页探查，
+       避免「5 页搜索 + 5 次主页 = 单轮 10 连发」把风控分顶爆；常规 1~2 页轮照常查。 */
     if(!stop&&!bstate.manualVerify&&!((throttle.until||0)>Date.now())){
-      try{ await probeSellerProfilesRound(); }catch(e){ log("   [主页信号] 跳过: "+String(e&&e.message).slice(0,80)); }
+      if(lastRoundPages>=3){
+        log("   [主页信号] 本轮已翻 "+lastRoundPages+" 页（补抓/基线），跳过本轮卖家主页探查以防单轮请求过密");
+      }else{
+        try{ await probeSellerProfilesRound(); }catch(e){ log("   [主页信号] 跳过: "+String(e&&e.message).slice(0,80)); }
+      }
     }
+    /* 本轮刚进入人工验证等待时，直接回到循环顶部由 manualVerify 分支守候（不要在这里先死等 15 分钟） */
+    if(bstate.manualVerify) continue;
     const base=(cfg.intervalSeconds||90)*1000;
     const jit=Math.round(((cfg.jitterSeconds||30)*1000)*(Math.random()*2-1));
     let wait=Math.max(15000,base+jit);

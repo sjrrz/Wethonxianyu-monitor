@@ -1067,6 +1067,7 @@ function createScanner(deps) {
     /* 重建基线时顺手把"当前在售"收进显示列表（不推送），否则刚清完记录面板会一片空白，
        用户会以为监控坏了——其实只是在等新商品。 */
     let seededAll=[];
+    let pagesFetched=0;
     await saveCookies();   /* 每轮把 cookie 落一次盘：_m_h5_tk 会轮换，会话 cookie 关了浏览器就没了 */
     /* 每轮开始前对齐一次"哪些任务的基线还没补"：
        首次运行、改了筛选条件、签名变了 —— 都要自动进入分轮续翻队列。
@@ -1185,6 +1186,7 @@ function createScanner(deps) {
         let firstPageDone=false;
         const fetchPage=async function(pg){
           const got=await callSearch(task,pg);
+          pagesFetched++;
           pageMetas.push(Object.assign({},bstate.pageMeta||{}));
           log("   第"+pg+"页: "+got.length+" 条");
           raw=raw.concat(got);
@@ -1720,21 +1722,32 @@ function createScanner(deps) {
              不停刷新/重新搜索会把用户正在做的验证直接打断，baxia 就会一直报"验证失败"。 */
           if(await pageLooksChallenged()){
             bstate.manualVerify=true; bstate.manualVerifyAt=Date.now();
+            bstate.manualVerifySawChallenge=true;
             throttle.until=Date.now()+900000;   /* 人工验证期间再兜底静默 15 分钟 */
             /* 无窗口模式下没法人工过验证 → 立刻切成可见窗口，并保留当前页面状态（cookie 会自动存/还原），
                让用户能在屏幕上点滑块/点选。验证完成、页面恢复正常后自动收回去。 */
             if(cfg.headless!==true&&cfg.noWindow!==false&&!bstate.VISIBLE_OVERRIDE){
               bstate.VISIBLE_OVERRIDE=true;
+              bstate.manualVerifySawChallenge=false;
               log("      → 当前是无窗口模式，弹了验证页：正在切换成【可见窗口】，请稍等几秒并在屏幕上完成验证。");
               try{ await saveCookies(); }catch(e){}
               await closeBrowserQuiet();
-              /* 重开成可见窗口后【不再立刻发请求】：立刻请求 = 立刻又触发限流，
-                 验证页会被刷掉，用户根本来不及点。所以这里只负责把窗口摆出来（goto 首页），
-                 真正等待由主循环的 manualVerify 分支负责（每 60s 检查，最多 120s 一轮）。 */
+              /* 重开成可见窗口后打开一次当前任务搜索页（而不是只停在首页），
+                 让真正的滑块/验证弹窗能在屏幕上显示出来供用户处理；此后不再刷新，交给主循环等待。 */
               try{
-                await ensurePage();
+                const vp=await ensurePage();
+                if(vp&&!vp.isClosed()){
+                  const verifyUrl="https://www.goofish.com/search?q="+encodeURIComponent(task.keyword||"");
+                  try{ await vp.goto(verifyUrl,{waitUntil:"domcontentloaded",timeout:15000}); }catch(_){}
+                  await nap(1500);
+                }
+                bstate.manualVerifySawChallenge=await pageLooksChallenged();
                 await bringPageToFront();
-                log("      → 可见窗口已就绪：请在屏幕上完成验证，程序会一直等着（不会刷新页面、不会打断你）。");
+                if(bstate.manualVerifySawChallenge){
+                  log("      → 可见窗口已打开验证页：请在屏幕上完成滑块/验证，程序会安静等待（不会刷新页面、不会打断你）。");
+                }else{
+                  log("      → 可见窗口未再弹出滑块（属纯频率限流），将在冷却结束后自动恢复扫描。");
+                }
               }catch(e){ log("      → 切可见窗口失败："+String(e.message).slice(0,80)); }
               /* 关键：不 continue 到下一轮就结束，而是留在 manualVerify 状态里 */
               bstate.manualVerify=true; bstate.manualVerifyAt=Date.now();
@@ -1860,7 +1873,7 @@ function createScanner(deps) {
         }
       }
     }
-    return {fresh:freshAll.length,seeded:seeded,seen:Object.keys(seen).length};
+    return {fresh:freshAll.length,seeded:seeded,seen:Object.keys(seen).length,pagesFetched:pagesFetched};
   }
   
   /* 把本轮各任务的体检结果聚合成"最差情况"，写进 /__scan/hits.json 的 fresh 字段。

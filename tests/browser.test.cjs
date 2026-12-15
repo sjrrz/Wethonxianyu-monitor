@@ -3,6 +3,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
 const {
+  createBrowser,
   createPageLock,
   goofishTokenOf,
   goofishTokenRaw,
@@ -121,5 +122,59 @@ describe('src/browser.cjs · 搜索请求构造与少返判定', () => {
     const noData = 'bx-ua=only';
     const added = replacePostDataJson(noData, '{"x":1}');
     assert.equal(added, 'data=' + encodeURIComponent('{"x":1}') + '&bx-ua=only');
+  });
+
+  it('loginSessFinish 拿到 unb 后会预热主站补齐 cna 等完整 Cookie 再存盘', async () => {
+    const fs = require('node:fs');
+    const os = require('node:os');
+    const path = require('node:path');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xy-browser-qr-'));
+    try {
+      const bm = createBrowser({
+        dataDir: tmpDir,
+        sleep: async () => {},
+        log: () => {},
+        readJSON: (_f, d) => d,
+        writeJSON: () => {},
+        atomicWriteFileSync: (f, c) => fs.writeFileSync(f, c, 'utf8'),
+        fmtPublishAt: () => ''
+      });
+      let visitedHome = false;
+      let injectedCookies = [];
+      bm.state.ctx = {
+        addCookies: async (arr) => { injectedCookies = arr; },
+        cookies: async () => injectedCookies
+      };
+      bm.state.loginSess = {
+        baseUnb: null,
+        finishing: false,
+        page: {
+          isClosed: () => false,
+          goto: async (url) => { if (url === 'https://www.goofish.com/') visitedHome = true; }
+        },
+        ctx: {
+          cookies: async () => visitedHome
+            ? [
+                { name: 'unb', value: '998877', domain: '.goofish.com', path: '/' },
+                { name: 'sgcookie', value: 'sg1', domain: '.goofish.com', path: '/' },
+                { name: 'tfstk', value: 'tf1', domain: '.goofish.com', path: '/' },
+                { name: 'cna', value: 'cna_fp_1', domain: '.goofish.com', path: '/' }
+              ]
+            : [
+                { name: 'unb', value: '998877', domain: '.goofish.com', path: '/' },
+                { name: 'sgcookie', value: 'sg1', domain: '.goofish.com', path: '/' }
+              ],
+          close: async () => {}
+        }
+      };
+      const r = await bm.loginSessFinish();
+      assert.equal(r.ok, true);
+      assert.equal(visitedHome, true, '应先访问闲鱼首页补齐主站 Cookie');
+      assert.equal(r.injected, 4, '应注入补齐后的完整 4 条 Cookie');
+      const saved = JSON.parse(fs.readFileSync(path.join(tmpDir, 'cookies.json'), 'utf8'));
+      assert.ok(saved.some((c) => c.name === 'cna'), '落盘 cookies.json 应包含 cna');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

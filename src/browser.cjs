@@ -213,6 +213,7 @@ function createBrowser(deps) {
     VISIBLE_OVERRIDE: false,
     manualVerify: false,
     manualVerifyAt: 0,
+    manualVerifySawChallenge: false,
     loggedOut: false,
     loginOkAt: 0,
     loginOkUnb: null,
@@ -356,6 +357,19 @@ function createBrowser(deps) {
     const unb = (cs.find(function (c) { return c.name === 'unb'; }) || {}).value || null;
     if (!unb || unb === s.baseUnb) return { ok: false, err: '还没扫到' };
     s.finishing = true;
+    /* 【2026-12-15 补齐主站 Cookie】只在 passport 登录页拿到 unb 就直接存盘，
+       往往只有 17~20 条 cookie，缺 cna 等阿里系基础指纹，容易在 2~3 小时后触发 RGV587。
+       这里顺手访问一次闲鱼首页种齐主站 cookie 再落盘（失败不影响登录成功）。 */
+    try {
+      if (s.page && !s.page.isClosed()) {
+        await s.page.goto('https://www.goofish.com/', { waitUntil: 'domcontentloaded', timeout: 10000 }).catch(function () {});
+        await sleep(1200);
+        const cs2 = await s.ctx.cookies();
+        if (Array.isArray(cs2) && cs2.length >= cs.length && cs2.some(function (c) { return c.name === 'unb'; })) {
+          cs = cs2;
+        }
+      }
+    } catch (e) {}
     try { atomicWriteFileSync(COOKIEF, JSON.stringify(cs, null, 1)); } catch (e) {}
     let injected = 0;
     if (state.ctx) {

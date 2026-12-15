@@ -290,6 +290,7 @@ describe('src/scanner.cjs · 推送配置掩码、合并与商贩名单管理', 
     try {
       const res = await scanner.scanOnce();
       assert.equal(res.fresh, 1);
+      assert.equal(res.pagesFetched, 4);
       assert.equal(hits.length, 1);
       assert.equal(hits[0].itemId, 'gpu_1');
       assert.equal(tokenWarnVal, false);
