@@ -211,6 +211,7 @@ function createBrowser(deps) {
     ctx: null,
     page: null,
     VISIBLE_OVERRIDE: false,
+    visibleCoolRounds: 0,
     manualVerify: false,
     manualVerifyAt: 0,
     manualVerifySawChallenge: false,
@@ -232,11 +233,20 @@ function createBrowser(deps) {
   let filterTreeLoaded = false;
   const descFail = {};
 
+  /* 不落盘/不回放阿里 baxia 的风控处罚标记（x5sectag / x5secdata），避免重启后把旧处罚标记反复带回新会话 */
+  const PUNISH_COOKIE_RE = /^x5sec(tag|data)$/i;
+  function filterCookiesForPersist(list) {
+    return (Array.isArray(list) ? list : []).filter(function (c) {
+      return c && c.name && !PUNISH_COOKIE_RE.test(String(c.name));
+    });
+  }
+
   async function restoreCookies() {
     try {
       if (!fs.existsSync(COOKIEF)) return 0;
-      const cs = JSON.parse(fs.readFileSync(COOKIEF, 'utf8'));
-      if (!Array.isArray(cs) || !cs.length) return 0;
+      const raw = JSON.parse(fs.readFileSync(COOKIEF, 'utf8'));
+      const cs = filterCookiesForPersist(raw);
+      if (!cs.length) return 0;
       await state.ctx.addCookies(cs.map(function (c) {
         return {
           name: c.name, value: c.value, domain: c.domain, path: c.path || '/',
@@ -251,8 +261,8 @@ function createBrowser(deps) {
   async function saveCookies() {
     if (state.loggedOut) return 0;
     try {
-      const cs = await state.ctx.cookies();
-      const names = new Set((cs || []).map(function (c) { return c.name; }));
+      const cs = filterCookiesForPersist(await state.ctx.cookies());
+      const names = new Set(cs.map(function (c) { return c.name; }));
       if (!names.has('sgcookie') && !names.has('tfstk')) {
         if (!saveCookies._warned) {
           saveCookies._warned = true;

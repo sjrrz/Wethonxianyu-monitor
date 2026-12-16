@@ -222,4 +222,46 @@ describe('src/browser.cjs · 搜索请求构造与少返判定', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('saveCookies 与 restoreCookies 自动过滤阿里风控处罚标记 x5sectag / x5secdata', async () => {
+    const fs = require('node:fs');
+    const os = require('node:os');
+    const path = require('node:path');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xy-browser-x5sec-'));
+    try {
+      const bm = createBrowser({
+        dataDir: tmpDir,
+        sleep: async () => {},
+        log: () => {},
+        readJSON: (_f, d) => d,
+        writeJSON: () => {},
+        atomicWriteFileSync: (f, c) => fs.writeFileSync(f, c, 'utf8'),
+        fmtPublishAt: () => ''
+      });
+      let restored = [];
+      bm.state.ctx = {
+        cookies: async () => [
+          { name: 'unb', value: '123', domain: '.goofish.com', path: '/' },
+          { name: 'sgcookie', value: 'sg', domain: '.goofish.com', path: '/' },
+          { name: 'tfstk', value: 'tf', domain: '.goofish.com', path: '/' },
+          { name: 'x5sectag', value: 'punish', domain: 'h5api.m.goofish.com', path: '/' },
+          { name: 'x5secdata', value: 'punish2', domain: 'h5api.m.goofish.com', path: '/' }
+        ],
+        addCookies: async (arr) => { restored = arr; }
+      };
+      const savedN = await bm.saveCookies();
+      assert.equal(savedN, 3);
+      const onDisk = JSON.parse(fs.readFileSync(path.join(tmpDir, 'cookies.json'), 'utf8'));
+      assert.equal(onDisk.some((c) => /x5sec(tag|data)/i.test(c.name)), false);
+
+      // 即使磁盘上残留了旧的 x5sectag，restoreCookies 也不会回放进浏览器
+      onDisk.push({ name: 'x5sectag', value: 'stale', domain: 'h5api.m.goofish.com', path: '/' });
+      fs.writeFileSync(path.join(tmpDir, 'cookies.json'), JSON.stringify(onDisk), 'utf8');
+      const restN = await bm.restoreCookies();
+      assert.equal(restN, 3);
+      assert.equal(restored.some((c) => /x5sec(tag|data)/i.test(c.name)), false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

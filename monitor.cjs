@@ -880,22 +880,27 @@ function seedThrottleFromLog(){
         const sawChallenge=!!bstate.manualVerifySawChallenge;
         bstate.manualVerify=false;
         bstate.manualVerifySawChallenge=false;
-        /* 之前为了过验证切成了可见窗口，这里自动收起，回到无窗口模式 */
-        if(bstate.VISIBLE_OVERRIDE){
-          bstate.VISIBLE_OVERRIDE=false;
-          try{ await saveCookies(); }catch(e){}
-          await closeBrowserQuiet();
-          log("         已收回可见窗口，恢复无窗口模式（下一轮自动重开）。");
-        }
         if(sawChallenge){
-          log("验证页已消失 → 验证通过。为避免刚过验证又触发风控，静默 60s 后恢复扫描。");
-          /* 用户真的在可见窗口过掉了滑块 → 无需再死等 15 分钟，冷却 60s 后平稳恢复 */
+          /* 【2026-12-16 保住刚过滑块的同一浏览器会话】
+             以前这里立刻 closeBrowserQuiet() 切回 --headless=new，导致刚在可见窗里通过滑块的
+             baxia 内存态与指纹瞬间作废，60 秒后无窗口第 1 轮立刻再次 FAIL_SYS_USER_VALIDATE。
+             现在保留这个已通过验证的可见窗口先稳跑 2 轮，确认不限流后再自动收回成无窗口。 */
+          try{ await saveCookies(); }catch(e){}
+          if(bstate.VISIBLE_OVERRIDE) bstate.visibleCoolRounds=2;
+          log("验证页已消失 → 验证通过（保留当前已验证浏览器先稳跑 2 轮，再自动收回无窗口）；静默 60s 后恢复扫描。");
           throttle.until=Date.now()+60000;
           throttle.level=0;
           throttle.reason="验证刚通过，冷却 60s";
           nextScanAt=new Date(Date.now()+60000).toISOString();
           await nap(60000);
         }else{
+          if(bstate.VISIBLE_OVERRIDE){
+            bstate.VISIBLE_OVERRIDE=false;
+            bstate.visibleCoolRounds=0;
+            try{ await saveCookies(); }catch(e){}
+            await closeBrowserQuiet();
+            log("         已收回可见窗口，恢复无窗口模式（下一轮自动重开）。");
+          }
           log("可见窗口未弹出滑块（属纯频率限流，非人工验证），继续走完整冷却期。");
         }
         if(stop) break;
@@ -979,6 +984,16 @@ function seedThrottleFromLog(){
     }
     /* 本轮刚进入人工验证等待时，直接回到循环顶部由 manualVerify 分支守候（不要在这里先死等 15 分钟） */
     if(bstate.manualVerify) continue;
+    /* 过滑块后保留的可见窗口：稳跑满 visibleCoolRounds 个正常轮次后自动收回为无窗口模式 */
+    if(bstate.VISIBLE_OVERRIDE&&!lastRoundErr&&Number(throttle.level||0)===0&&!((throttle.until||0)>Date.now())){
+      if(bstate.visibleCoolRounds>0) bstate.visibleCoolRounds--;
+      if(bstate.visibleCoolRounds<=0){
+        bstate.VISIBLE_OVERRIDE=false;
+        try{ await saveCookies(); }catch(e){}
+        await closeBrowserQuiet();
+        log("   ✔ 已连续稳跑恢复，自动收回可见窗口切回无窗口模式。");
+      }
+    }
     const base=(cfg.intervalSeconds||90)*1000;
     const jit=Math.round(((cfg.jitterSeconds||30)*1000)*(Math.random()*2-1));
     let wait=Math.max(15000,base+jit);
