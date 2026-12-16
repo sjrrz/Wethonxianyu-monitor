@@ -214,7 +214,12 @@ function createScanner(deps) {
   const SPROF=path.join(DATA,"seller-profile.json");
   let sellerProfiles=readJSON(SPROF,{});   /* { sellerId:{items,rates,lvl,bq,intro,at} } */
   const SPROF_TTL=7*86400000;              /* 主页数据一周内复用，商贩不会突然变成个人 */
-  const SPROF_GAP=1500;                    /* 实测安全间隔，再快就被成段挡回 */
+  const SPROF_GAP=2500;                    /* 基准安全间隔（实发时再加 0~2000ms 随机抖动，避免等距机械发包） */
+  function jitterMs(minMs,maxMs){
+    const lo=Math.max(0,Number(minMs)||0);
+    const hi=Math.max(lo,Number(maxMs)||lo);
+    return lo+Math.floor(Math.random()*(hi-lo+1));
+  }
   const SPROF_MAX=8000;                    /* 档案容量上限：防止长期运行无限膨胀；超限时优先保留屏蔽名单和当前命中里的卖家 */
   function pruneSellerProfiles(maxEntries){
     const limit=Math.max(100,Number(maxEntries||SPROF_MAX));
@@ -304,7 +309,7 @@ function createScanner(deps) {
           fail++; consecFail++;
           if(consecFail>=3) break;
         }
-        await nap(SPROF_GAP);
+        await nap(jitterMs(SPROF_GAP, SPROF_GAP+2000));
       }
       if(ok) sellerProfileSave();
       sprofLastAt=Date.now();
@@ -1300,7 +1305,10 @@ function createScanner(deps) {
         if(!hitEmpty&&!deepFailedAt){
           const from=Math.max(2,startPg);
           for(let pg=from;pg<=pages;pg++){
-            if(pg>1) await nap(needDeep?Math.max(1200,Number(cfg.deepPageGapMs)||1500):(catchupPages?Math.max(1500,Number(cfg.catchupPageGapMs)||3500):1500));
+            if(pg>1){
+              const baseGap=needDeep?Math.max(1200,Number(cfg.deepPageGapMs)||1500):(catchupPages?Math.max(1500,Number(cfg.catchupPageGapMs)||3500):2500);
+              await nap(baseGap+jitterMs(0, needDeep||catchupPages?1200:2000));
+            }
             try{
               const g=await fetchPage(pg);
               if(g.length===0){ hitEmpty=true; pages=pg-1; break; }   /* 空页说明到底了 */
@@ -1739,9 +1747,13 @@ function createScanner(deps) {
                 if(vp&&!vp.isClosed()){
                   const verifyUrl="https://www.goofish.com/search?q="+encodeURIComponent(task.keyword||"");
                   try{ await vp.goto(verifyUrl,{waitUntil:"domcontentloaded",timeout:15000}); }catch(_){}
-                  await nap(1500);
+                  /* 异步 baxia 滑块往往在「加载中…」后 3~6 秒才弹出来，轮询等最多 8 秒再判，避免 2 秒闪退关窗 */
+                  for(let wi=0;wi<8;wi++){
+                    await nap(1000);
+                    if(await pageLooksChallenged()){ bstate.manualVerifySawChallenge=true; break; }
+                  }
                 }
-                bstate.manualVerifySawChallenge=await pageLooksChallenged();
+                if(!bstate.manualVerifySawChallenge) bstate.manualVerifySawChallenge=await pageLooksChallenged();
                 await bringPageToFront();
                 if(bstate.manualVerifySawChallenge){
                   log("      → 可见窗口已打开验证页：请在屏幕上完成滑块/验证，程序会安静等待（不会刷新页面、不会打断你）。");
