@@ -177,4 +177,49 @@ describe('src/browser.cjs · 搜索请求构造与少返判定', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('loginSessFinish 在取数浏览器尚未启动(state.ctx=null)时也能立刻刷新 freshInfo 为已登录', async () => {
+    const fs = require('node:fs');
+    const os = require('node:os');
+    const path = require('node:path');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xy-browser-qr-nullctx-'));
+    try {
+      const freshInfo = { loginBad: true, loginUnb: null, loginLevel: 'bad', loginWhy: '已手动退出账号' };
+      const bm = createBrowser({
+        dataDir: tmpDir,
+        getFreshInfo: () => freshInfo,
+        sleep: async () => {},
+        log: () => {},
+        readJSON: (f, d) => (fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : d),
+        writeJSON: () => {},
+        atomicWriteFileSync: (f, c) => fs.writeFileSync(f, c, 'utf8'),
+        fmtPublishAt: () => ''
+      });
+      bm.state.ctx = null;
+      bm.state.loggedOut = true;
+      bm.state.loginSess = {
+        baseUnb: null,
+        finishing: false,
+        page: { isClosed: () => false, goto: async () => {} },
+        ctx: {
+          cookies: async () => [
+            { name: 'unb', value: '2200651806796', domain: '.goofish.com', path: '/' },
+            { name: 'sgcookie', value: 'sg_ok', domain: '.goofish.com', path: '/' },
+            { name: 'tfstk', value: 'tf_ok', domain: '.goofish.com', path: '/' },
+            { name: 'cookie2', value: 'ck2', domain: '.goofish.com', path: '/' }
+          ],
+          close: async () => {}
+        }
+      };
+      const r = await bm.loginSessFinish();
+      assert.equal(r.ok, true);
+      assert.equal(r.logged, true);
+      assert.equal(bm.state.loggedOut, false);
+      assert.equal(freshInfo.loginBad, false, '扫码成功后 loginBad 必须立刻变为 false');
+      assert.equal(freshInfo.loginUnb, '2200651806796');
+      assert.equal(freshInfo.loginLevel, 'ok');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

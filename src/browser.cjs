@@ -387,13 +387,21 @@ function createBrowser(deps) {
     }
     loginSessClose();
     state.loginOkAt = Date.now(); state.loginOkUnb = unb; state.loggedOut = false;
-    try { await checkLogin(); } catch (e) {}
-    try { await saveCookies(); } catch (e) {}
+    /* 【2026-12-16 修复：浏览器已关闭(state.ctx===null)时扫码成功却仍显示"未登录"】
+       限流切可见窗收回后 state.ctx 为 null，此时退出再扫码：cookie 已成功写盘，
+       但旧逻辑 checkLogin() 直接调 state.ctx.cookies() 抛错被吞，导致 freshInfo.loginBad
+       一直卡在 true，面板持续提示未登录。传入刚扫到的 cs 让 checkLogin 立即刷新状态。 */
+    try { await checkLogin(state.ctx ? undefined : cs); } catch (e) {}
+    if (state.ctx) { try { await saveCookies(); } catch (e) {} }
     const throttle = getThrottle();
     throttle.until = 0; throttle.level = 0; throttle.reason = ''; throttle.count = 0;
     setNextScanAt(new Date().toISOString());
-    log('面板扫码登录成功：unb=' + unb + '，已注入当前浏览器 ' + injected + ' 条 cookie（未重启）');
-    return { ok: true, logged: true, unb: unb, injected: injected };
+    if (state.ctx) {
+      log('面板扫码登录成功：unb=' + unb + '，已注入当前浏览器 ' + injected + ' 条 cookie（未重启）');
+    } else {
+      log('面板扫码登录成功：unb=' + unb + '，已保存 ' + cs.length + ' 条 cookie（取数浏览器待命未开，下次扫描自动加载）');
+    }
+    return { ok: true, logged: true, unb: unb, injected: injected || cs.length };
   }
 
   async function closeBrowserQuiet() {
@@ -496,10 +504,15 @@ function createBrowser(deps) {
     return state.page;
   }
 
-  async function checkLogin() {
+  async function checkLogin(cookiesOverride) {
     try {
       const freshInfo = getFreshInfo();
-      const all = await state.ctx.cookies();
+      let all = Array.isArray(cookiesOverride) ? cookiesOverride : null;
+      if (!all) {
+        if (state.ctx) all = await state.ctx.cookies();
+        else all = readJSON(COOKIEF, []);
+      }
+      if (!Array.isArray(all)) all = [];
       const have = new Set(all.map(function (c) { return c.name; }));
       const pick = function (n) { return (all.find(function (c) { return c.name === n; }) || {}).value || null; };
       const unb = pick('unb'), sg = pick('sgcookie'), tf = pick('tfstk');
