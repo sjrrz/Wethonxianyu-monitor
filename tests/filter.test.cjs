@@ -200,6 +200,9 @@ describe('src/filter.cjs · 商贩三路信号识别', () => {
     assert.equal(titleHardShopMatch('支持邮寄包邮，不撕标。质量问题7天内可协商退换'), '防拆/不撕标');
     assert.equal(titleHardShopMatch('发货前提供实拍视频，默发圆通，顺丰补差'), '发货前实拍视频');
     assert.equal(titleHardShopMatch('纯原无修，店保365天本地面交'), '店铺质保');
+    assert.equal(titleHardShopMatch('iPhoneXsMax 256G 便宜包邮出 可以插卡 需要多大小宝可以联系 走平台下单'), '多配置/问要多大');
+    assert.equal(titleHardShopMatch('iPhone XS Max 256G，电池健康度90左右，适合当备用机、学生机、主力机都很合适'), 'AI堆货模板(模糊电池+三机排比)');
+    assert.equal(titleHardShopMatch('苹果xsmax 256G，电池健康77%，适合主力机、备用机、拍照机'), '');
     assert.equal(titleHardShopMatch('个人自用无拆修，官网在保，发货前视频确认，售出不退不换'), '');
     assert.equal(titleHardShopMatch('自用苹果14 Pro 256G，原装无修，支持同城自提'), '');
 

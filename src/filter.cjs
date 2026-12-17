@@ -227,8 +227,12 @@ const HARD_TITLE_RULES = [
   { name: '发货前实拍视频', re: /发货前(?:可)?(?:提供|发|拍|录|录制)(?:实拍|验机|细节)视频|下单(?:后)?(?:可)?(?:提供|发|拍)实拍视频/ },
   { name: '顺丰补差', re: /顺丰(?:需)?补差|补差(?:价)?发顺丰/ },
   { name: '批发/回收/代理', re: /两台起|多台起|批发价|同行拿货|一手货源|招代理|支持批发|大量现货|量大从优|批量出货|回收置换|高价回收|全国回收/ },
+  { name: '多配置/问要多大', re: /需要\s*多大|要多大(?:内存|容量)?|多大(?:内存|容量)(?:都有|可选)|配置(?:齐全|都有|可选)|颜色(?:齐全|都有|随机|可选)|内存(?:齐全|都有|可选)|多台(?:现货|可选)/ },
   { name: '实体店话术', re: /实体店(?:直营|发货|出货|现货|保修|质保|保障|经营|销售)|本(?:店|铺)(?:所有|全部|承诺|专注|主营)/ }
 ];
+
+const VAGUE_BATTERY_RE = /电池健康(?:度)?\s*(?:\d{2}\s*左右|正常|良好|很好|不错|高|耐用|85\+|90\+)/;
+const THREE_ROLES_RE = /适合(?:当|做)?(?:主力机|备用机|学生机|拍照机|工作机|游戏机)[、，,/／\s]+(?:主力机|备用机|学生机|拍照机|工作机|游戏机)[、，,/／\s]+(?:主力机|备用机|学生机|拍照机|工作机|游戏机)/;
 
 function titleHardShopMatch(title) {
   const t = String(title || '');
@@ -236,6 +240,7 @@ function titleHardShopMatch(title) {
   for (let i = 0; i < HARD_TITLE_RULES.length; i++) {
     if (HARD_TITLE_RULES[i].re.test(t)) return HARD_TITLE_RULES[i].name;
   }
+  if (VAGUE_BATTERY_RE.test(t) && THREE_ROLES_RE.test(t)) return 'AI堆货模板(模糊电池+三机排比)';
   return '';
 }
 
