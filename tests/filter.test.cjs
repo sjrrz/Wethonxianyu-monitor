@@ -8,6 +8,7 @@ const {
   createFilter,
   storageWritten,
   matchStorage,
+  cpvStoragesOf,
   tagStorage,
   deviceTitle,
   sellerNameLooksShop,
@@ -43,6 +44,7 @@ function makeFilter(extra) {
     getHits: () => (opts.hits || []),
     getSellerBlocklist: () => (opts.sellerBlocklist || {}),
     getSellerProfiles: () => (opts.sellerProfiles || {}),
+    getFilterTreeCache: () => (opts.filterTreeCache || {}),
     publishMsOf: (h) => Number((h && h.publishTime) || 0)
   });
 }
@@ -97,6 +99,46 @@ describe('src/filter.cjs · 手机/容量/配件与加价过滤', () => {
     // 价格哨兵与占位价精准拦截
     assert.equal(f.localFilter({ keyword: '苹果', cpvFilters: { '1': ['2'] } }, { title: '苹果回收', price: 99999999 }), false);
     assert.equal(f.localFilter({ keyword: '苹果', maxPrice: 500, cpvFilters: { '1': ['2'] } }, { title: '苹果官方订单 代购定金', price: 1 }), false);
+  });
+
+  it('cpvFilters 勾选存储容量时，localFilter 执行本地二次容量校验拦掉 64G/128G，且不误杀非存储类目', () => {
+    const task = {
+      keyword: 'xsmax',
+      minPrice: 200,
+      maxPrice: 500,
+      cpvFilters: { '12304035': ['11835346', '25484125'] } // 256GB, 512GB
+    };
+    assert.deepEqual(cpvStoragesOf(task, {}), [256, 512]);
+    // 选了「其他」时不限制
+    assert.deepEqual(cpvStoragesOf({ keyword: 'xsmax', cpvFilters: { '12304035': ['11835346', '20213'] } }, {}), []);
+    // 非存储属性（如品牌/成色）不触发容量过滤
+    assert.deepEqual(cpvStoragesOf({ keyword: '显卡', cpvFilters: { '20000': ['30111'] } }, {}), []);
+    // 通过 filterTreeCache 的 pname 自动识别非 12304035 的存储容量组（含 2TB）
+    assert.deepEqual(
+      cpvStoragesOf(
+        { keyword: '电脑', cpvFilters: { '99999': ['v1', 'v2'] } },
+        { 电脑: [{ pid: '99999', pname: '硬盘容量', values: [{ vid: 'v1', label: '1TB' }, { vid: 'v2', label: '2TB' }] }] }
+      ),
+      [1024, 2048]
+    );
+
+    const fLoose = makeFilter({ cfg: { placeholderPriceMax: 10, storageStrict: false } });
+    assert.equal(fLoose.localFilter(task, { title: 'Apple iPhone Xs Max 64G 国行版', price: 460 }), false);
+    assert.equal(fLoose.localFilter(task, { title: '苹果xsmax 128G金色 国行', price: 420 }), false);
+    assert.equal(fLoose.localFilter(task, { title: '苹果xsmax 64内存 国行', price: 350 }), false);
+    assert.equal(fLoose.localFilter(task, { title: '苹果xsmax 成色好', tags: ['64GB'], price: 400 }), false);
+    assert.equal(fLoose.localFilter(task, { title: 'Apple iPhone Xs Max 256G 国行版', price: 480 }), true);
+    assert.equal(fLoose.localFilter(task, { title: '苹果xsmax 512G 黑色', price: 500 }), true);
+    assert.equal(fLoose.localFilter(task, { title: '苹果xsmax 256内存 原装', price: 450 }), true);
+    assert.equal(fLoose.localFilter(task, { title: '苹果xsmax 个人自用未写容量', price: 450 }), true);
+
+    const fStrict = makeFilter({ cfg: { placeholderPriceMax: 10, storageStrict: true } });
+    assert.equal(fStrict.localFilter(task, { title: '苹果xsmax 个人自用未写容量', price: 450 }), false);
+    assert.equal(fStrict.localFilter(task, { title: '苹果xsmax 256G 个人自用', price: 450 }), true);
+
+    // 2TB 匹配正常
+    assert.equal(matchStorage('macbook pro 2tb 国行', 2048), true);
+    assert.equal(matchStorage('macbook pro 1tb 国行', 2048), false);
   });
 
   it('屏蔽词命中统计按 itemId 去重且支持快照/还原（diag 不留痕）', () => {

@@ -64,13 +64,78 @@ function buildRegionIndex(regions) {
 }
 
 function storageWritten(titleLower) {
-  return /(^|[^0-9])(\d{2,4})\s*(gb?|tb?)([^0-9]|$)/i.test(String(titleLower || ''));
+  const s = String(titleLower || '');
+  return /(^|[^0-9])(\d{2,4})\s*(gb?|tb?)([^0-9]|$)/i.test(s)
+    || /(^|[^0-9])(16|32|64|128|256|512|1024)\s*内存/.test(s);
 }
 
 function matchStorage(titleLower, n) {
-  if (n >= 1024) return /(^|[^0-9])(1\s*tb?|1024\s*gb?)([^0-9]|$)/i.test(titleLower);
-  const re = new RegExp('(^|[^0-9])' + n + '\\s*gb?([^0-9]|$)', 'i');
-  return re.test(titleLower);
+  const s = String(titleLower || '');
+  if (n >= 1024) {
+    const tb = n / 1024;
+    if (new RegExp('(^|[^0-9])(' + tb + '\\s*tb?|' + n + '\\s*gb?)([^0-9]|$)', 'i').test(s)) return true;
+  } else {
+    const re = new RegExp('(^|[^0-9])' + n + '\\s*gb?([^0-9]|$)', 'i');
+    if (re.test(s)) return true;
+  }
+  return new RegExp('(^|[^0-9])' + n + '\\s*内存', 'i').test(s);
+}
+
+/* 闲鱼官方「存储容量」属性（pid=12304035）常用 vid → 容量(GB) 兜底映射 */
+const CPV_STORAGE_VIDS = {
+  '21402': 4, '41420': 8, '103646': 16, '4209035': 32,
+  '6630567': 64, '11835331': 128, '11835346': 256,
+  '25484125': 512, '3228744': 640, '118104': 1024, '118101': 2048
+};
+
+function parseStorageLabel(label) {
+  const m = /^\s*(\d+)\s*(GB|TB|G|T)\s*$/i.exec(String(label || ''));
+  if (!m) return null;
+  let n = Number(m[1]);
+  if (/^T/i.test(m[2])) n = n * 1024;
+  return (isFinite(n) && n > 0) ? n : null;
+}
+
+/* 从任务的 cpvFilters 里解析用户选中的目标存储容量（GB 数组）；没选或选了「其他」返回 [] */
+function cpvStoragesOf(task, filterTreeCache) {
+  const cf = task && task.cpvFilters;
+  if (!cf || typeof cf !== 'object' || Array.isArray(cf)) return [];
+  const pids = Object.keys(cf);
+  if (!pids.length) return [];
+  const trees = (filterTreeCache && typeof filterTreeCache === 'object') ? filterTreeCache : {};
+  const kwKey = String((task && task.keyword) || '').trim().toLowerCase();
+  const findGroup = function (pid) {
+    if (kwKey && Array.isArray(trees[kwKey])) {
+      const g = trees[kwKey].find(function (x) { return x && String(x.pid) === String(pid); });
+      if (g) return g;
+    }
+    for (const k in trees) {
+      const arr = trees[k];
+      if (!Array.isArray(arr)) continue;
+      const g = arr.find(function (x) { return x && String(x.pid) === String(pid); });
+      if (g) return g;
+    }
+    return null;
+  };
+  const out = [];
+  for (const pid of pids) {
+    const vids = (Array.isArray(cf[pid]) ? cf[pid] : []).map(String).filter(Boolean);
+    if (!vids.length) continue;
+    const grp = findGroup(pid);
+    const isStoragePid = (String(pid) === '12304035') || !!(grp && /存储容量|机身内存|硬盘容量|储存容量/.test(String(grp.pname || '')));
+    if (!isStoragePid) continue;
+    for (const vid of vids) {
+      let label = '';
+      if (grp && Array.isArray(grp.values)) {
+        const hit = grp.values.find(function (v) { return v && String(v.vid) === vid; });
+        if (hit && hit.label) label = String(hit.label);
+      }
+      if (vid === '20213' || /其他/.test(label)) return [];
+      const n = label ? parseStorageLabel(label) : (CPV_STORAGE_VIDS[vid] || null);
+      if (n && out.indexOf(n) < 0) out.push(n);
+    }
+  }
+  return out;
 }
 
 function tagBrand(tags, key) {
@@ -270,6 +335,7 @@ function createFilter(deps) {
   const getHits = typeof d.getHits === 'function' ? d.getHits : () => [];
   const getSellerBlocklist = typeof d.getSellerBlocklist === 'function' ? d.getSellerBlocklist : () => ({});
   const getSellerProfiles = typeof d.getSellerProfiles === 'function' ? d.getSellerProfiles : () => ({});
+  const getFilterTreeCache = typeof d.getFilterTreeCache === 'function' ? d.getFilterTreeCache : () => ({});
   const publishMsOf = typeof d.publishMsOf === 'function' ? d.publishMsOf : (h) => Number((h && h.publishTime) || 0);
   const log = typeof d.log === 'function' ? d.log : () => {};
 
@@ -441,6 +507,7 @@ function createFilter(deps) {
       if (!hit && !hasAnyKeyword(tl, brandNeed)) { noteDrop('非目标品牌', '需 ' + brandNeed.join('/')); return false; }
     }
     if (!hasCpv && (task.versions || []).length && !hasAnyKeyword(tl, task.versions)) { noteDrop('非目标型号', '需 ' + task.versions.join('/')); return false; }
+    const cpvWantStorages = hasCpv ? cpvStoragesOf(task, getFilterTreeCache()) : [];
     if (!hasCpv) {
       const tags = it.tags || [];
       const st = tagStorage(tags);
@@ -472,6 +539,24 @@ function createFilter(deps) {
         notePass('标题未写容量');
       } else {
         noteDrop('非手机品类(未写容量)', title.slice(0, 20)); return false;
+      }
+    } else if (cpvWantStorages.length) {
+      /* 勾了官方「存储容量」筛选项（cpvFilters）时，闲鱼服务端经常漏过 64G/128G，
+         这里按选中的目标容量做本地二次兜底，只作用于选了存储容量的任务，不误杀其他品类。 */
+      const tags = it.tags || [];
+      const st = tagStorage(tags);
+      if (st.length) {
+        if (!cpvWantStorages.some(function (n) { return st.indexOf(Number(n)) >= 0; })) {
+          noteDrop('容量不符(标签)', '标签 ' + st.join('/') + 'GB · ' + title.slice(0, 20)); return false;
+        }
+      } else if (storageWritten(tl)) {
+        if (!cpvWantStorages.some(function (n) { return matchStorage(tl, Number(n)); })) {
+          noteDrop('容量不符(标题)', '需 ' + cpvWantStorages.join('/') + 'GB · ' + title.slice(0, 20)); return false;
+        }
+      } else if (cfg.storageStrict) {
+        noteDrop('未写容量(严格模式)', title.slice(0, 20)); return false;
+      } else {
+        notePass('标题未写容量');
       }
     }
 
@@ -596,6 +681,8 @@ function createFilter(deps) {
     hasAnyKeyword,
     storageWritten,
     matchStorage,
+    parseStorageLabel,
+    cpvStoragesOf,
     tagBrand,
     tagStorage,
     deviceTitle,
@@ -639,6 +726,9 @@ module.exports = {
   ACCESSORY_RE,
   storageWritten,
   matchStorage,
+  CPV_STORAGE_VIDS,
+  parseStorageLabel,
+  cpvStoragesOf,
   tagBrand,
   tagStorage,
   deviceTitle,

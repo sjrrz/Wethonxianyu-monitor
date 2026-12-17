@@ -233,6 +233,7 @@ const REGIONS=readJSON(REGIONF,[]);
  * 已纯搬家拆至 src/filter.cjs（逻辑 100% 一致，独立可测）
  * ========================================================================== */
 const WORDF=path.join(DATA,"word-hits.json");
+let _getFilterTreeCache = () => ({});
 const { createFilter } = require("./src/filter.cjs");
 const {
   REGION_IDX,
@@ -271,6 +272,7 @@ const {
   getHits: () => hits,
   getSellerBlocklist: () => sellerBlocklist,
   getSellerProfiles: () => sellerProfiles,
+  getFilterTreeCache: () => _getFilterTreeCache(),
   publishMsOf,
   log,
   initialWordHits: readJSON(WORDF, {})
@@ -531,6 +533,7 @@ const {
   hasStaleBrowsers,
   killByProfileAsync
 } = browserMod;
+_getFilterTreeCache = () => (bstate && bstate.filterTreeCache) || {};
 
 /* ===== 卖家主页预览（点「看主页」在面板里核对，别误判）=====
    为什么要有：第三路信号（主页件数/简介）是自动判的，判错了就会把个人卖家误当商贩屏蔽掉。
