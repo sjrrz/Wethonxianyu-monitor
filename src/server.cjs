@@ -343,8 +343,8 @@ function createServer(deps) {
           res.writeHead(200,{"content-type":"application/json; charset=utf-8","cache-control":"no-store"});
           return res.end(JSON.stringify({ok:true,on:!!cfg.autoBlockSellers,min:Math.max(2,Number(cfg.autoBlockMinCount||5)),
             days:Math.max(1,Number(cfg.autoBlockWindowDays||7)),byName:cfg.autoBlockByName!==false,byDeals:!!cfg.autoBlockByDeals,
-            byShop:cfg.autoBlockByShop!==false,minItems:Math.max(1,Number(cfg.autoBlockMinItems||40)),shopProbed:Object.keys(sellerProfiles).length,
-            blocked:Object.keys(sellerBlocklist).map(function(k){ const e=sellerBlocklist[k]; return {sellerId:k,name:e.name||"",rate:e.rate||"",deals:e.deals||0,at:e.at}; }),
+            byShop:cfg.autoBlockByShop!==false,hardShops:cfg.autoBlockHardShops!==false,minItems:Math.max(1,Number(cfg.autoBlockMinItems||40)),shopProbed:Object.keys(sellerProfiles).length,
+            blocked:Object.keys(sellerBlocklist).map(function(k){ const e=sellerBlocklist[k]; return {sellerId:k,name:e.name||"",rate:e.rate||"",deals:e.deals||0,at:e.at,why:e.why||"",auto:!!e.auto}; }),
             suspects:(freshInfo.sellerSuspects||[]).map(function(s){ return {sellerId:s.sellerId,name:s.name,count:s.count,rate:s.rate,deals:s.deals,newest:s.newest,blocked:!!s.blocked,why:s.why||"",
               shopItems:s.shopItems,shopIntro:s.shopIntro||"",shopLvl:s.shopLvl||"",shopBq:s.shopBq||""}; })}));
         }
@@ -610,7 +610,7 @@ function createServer(deps) {
              "autoOpen","maxDescPerRound","showExistingOnFirstRun",
              "autoBlockSellers","autoBlockMinCount","autoBlockWindowDays",
              "autoBlockByName","autoBlockByDeals","autoBlockMinDeals",
-             "autoBlockByShop","autoBlockMinItems","autoBlockMaxProbePerRound",
+             "autoBlockByShop","autoBlockHardShops","autoBlockMinItems","autoBlockMaxProbePerRound",
               "remoteStatusUrl"].forEach(k=>{
                /* notify 单独处理：面板不回显明文凭据，直接赋值会把已填的 key 覆盖成空。
                   见 mergeNotifyConfig 的注释。 */
@@ -667,6 +667,7 @@ function createServer(deps) {
           autoBlockByDeals:!!cfg.autoBlockByDeals,
           autoBlockMinDeals:Math.max(1,Number(cfg.autoBlockMinDeals||100)),
           autoBlockByShop:cfg.autoBlockByShop!==false,
+          autoBlockHardShops:cfg.autoBlockHardShops!==false,
           autoBlockMinItems:Math.max(1,Number(cfg.autoBlockMinItems||40)),
           autoBlockMaxProbePerRound:Math.max(0,Math.min(40,Number(cfg.autoBlockMaxProbePerRound!=null?cfg.autoBlockMaxProbePerRound:15))),
           /* 【2026-11-04 补】这 7 个键原来 GET 不回传，面板就算加了控件也读不到当前值，

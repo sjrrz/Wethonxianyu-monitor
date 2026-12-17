@@ -199,7 +199,10 @@
       + '</div>'
       + '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:#6e6e73;cursor:pointer">'
       + '<input type="checkbox" id="__scan_abon"' + (state.conf.autoBlockSellers === false ? '' : ' checked') + ' style="width:15px;height:15px;accent-color:#ff9500;cursor:pointer">'
-      + '启用自动识别（只做提示 + 勾选确认，不会自己删你的商品）</label>'
+      + '启用商贩识别（总开关：关闭后既不自动屏蔽，也不展示疑似商贩候选）</label>'
+      + '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:#1d1d1f;cursor:pointer;margin-top:8px">'
+      + '<input type="checkbox" id="__scan_abhard"' + (state.conf.autoBlockHardShops === false ? '' : ' checked') + ' style="width:15px;height:15px;accent-color:#ff9500;cursor:pointer">'
+      + '<span><b>扫货时自动屏蔽铁证商贩</b>（持证/个体工商户、不撕标/7天退换/店保/发货前实拍视频等硬行话、≥3号复制矩阵、强商家昵称）<b style="color:#34c759">推荐开</b></span></label>'
       + '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:#6e6e73;cursor:pointer;margin-top:8px">'
       + '<input type="checkbox" id="__scan_abname"' + (state.conf.autoBlockByName === false ? '' : ' checked') + ' style="width:15px;height:15px;accent-color:#ff9500;cursor:pointer">'
       + '昵称识别（名字里带 数码/通讯/回收/优品/批发/店 等词，且 ≥2 条）<b style="color:#34c759">推荐开</b></label>'
@@ -224,9 +227,9 @@
       + '实测用你已屏蔽的 14 个商贩当标准答案：频次(7天)+昵称 → 全部认出，候选举例 25 个；'
       + '加评价数会多冒出 43 个卖得多的个人号（如「卖原装机的小刘 评价3866」），所以默认关。<br>'
       + '「主页识别」是第三路：直接看这个号本身有多大（宝贝 147 件 vs 个人 3 件），'
-      + '能抓到「我们只搜到 1 条但库存几百件」的大商贩（比如 木子数码 1 条 / 主页 238 件）。'
-      + '实测 阈值 40 件 → 认出 79% 你屏蔽过的、误判 20%；加上简介关键词 → 认出 87%、误判 29%，'
-      + '而且误判那批逐个看基本也是商贩。<br>'
+      + '能抓到「我们只搜到 1 条但库存几百件」的大商贩（比如 木子数码 1 条 / 主页 238 件）。<br>'
+      + '「铁证商贩自动屏蔽」纯本地内存判断，<b>零额外网络请求</b>（不增加风控）；自动拉黑的卖家都会写明原因并存进「查看/解除屏蔽名单」，'
+      + '误伤了随时一键解除，解除后系统会记住放行，不再重复自动拉黑；至于「假装女生出片/磨皮/宝子」这类软特征，只送进顶部「疑似商贩」候选栏让你自己把关。<br>'
       + '已屏蔽卖家的历史商品会一起参与统计，所以屏蔽得越多不会让识别失灵。</div></div>'
       + '<div style="padding:0 0 16px;border-bottom:1px solid var(--line);margin-bottom:16px">'
       + '<div style="font-size:13px;font-weight:600;color:#1d1d1f;margin-bottom:10px">建基线时只收多久以内发布的货</div>'
@@ -717,6 +720,7 @@
       var abMin = document.getElementById('__scan_abmin');
       var abDays = document.getElementById('__scan_abdays');
       var abOn = document.getElementById('__scan_abon');
+      var abHard = document.getElementById('__scan_abhard');
       var abName = document.getElementById('__scan_abname');
       var abDeals = document.getElementById('__scan_abdeals');
       var abMDeal = document.getElementById('__scan_abmdeal');
@@ -729,6 +733,7 @@
       if (abMin) payload.autoBlockMinCount = Math.max(2, Math.min(200, Number(abMin.value) || 5));
       if (abDays) payload.autoBlockWindowDays = Math.max(1, Math.min(30, Number(abDays.value) || 7));
       if (abOn) payload.autoBlockSellers = !!abOn.checked;
+      if (abHard) payload.autoBlockHardShops = !!abHard.checked;
       if (abName) payload.autoBlockByName = !!abName.checked;
       if (abDeals) payload.autoBlockByDeals = !!abDeals.checked;
       if (abMDeal) payload.autoBlockMinDeals = Math.max(1, Math.min(99999, Number(abMDeal.value) || 100));

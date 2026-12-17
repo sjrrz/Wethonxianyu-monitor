@@ -7,6 +7,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const { bqLabel, buildMatrixIndex, hardShopReasonOf } = require("./filter.cjs");
 
 /* 纯任务签名函数（静态导出供单测直接调用） */
 function sigOfTaskStatic(t) {
@@ -34,6 +35,7 @@ function createScanner(deps) {
     localFilter, blockWordsOf, computeSellerSuspects,
     sellerIntroLooksShop, sellerNameLooksShop,
     resetDropStats, dropStatsLine, dropPassLine,
+    noteDrop = () => {},
     noteWordHit, pruneWordHits, getWordHits,
     setSellerBlockSilent, getSellerBlockSilentCount
   } = deps;
@@ -145,7 +147,25 @@ function createScanner(deps) {
          昵称会重复、会改、还会为空（库里 864 条里 28 条空），seller_id 才是稳定主键
      屏蔽/解屏都是当场生效，不动签名、不清库。 */
   const SBLOCKF=path.join(DATA,"seller-blocklist.json");
-  let sellerBlocklist=readJSON(SBLOCKF,{});   /* {sellerId:{name,rate,deals,at,why}} */
+  let sellerBlocklist=readJSON(SBLOCKF,{});   /* {sellerId:{name,rate,deals,at,why,auto}} */
+  /* 用户手动解除过的「自动屏蔽卖家」放行白名单：解除后自动屏蔽不再反复拉黑同一人；手动再次屏蔽会自动移出白名单 */
+  const SALLOWF=path.join(DATA,"seller-allowlist.json");
+  let sellerAllowlist=(function(){
+    try{ const o=readJSON(SALLOWF,{}); return (o&&typeof o==="object")?o:{}; }catch(e){ return {}; }
+  })();
+  function sellerAllowSave(){
+    try{
+      const ks=Object.keys(sellerAllowlist);
+      if(ks.length>2000){
+        ks.sort(function(a,b){ return (Number(sellerAllowlist[a])||0)-(Number(sellerAllowlist[b])||0); });
+        for(let i=0;i<ks.length-2000;i++) delete sellerAllowlist[ks[i]];
+      }
+      writeJSON(SALLOWF,sellerAllowlist);
+    }catch(e){}
+  }
+  function sellerIsAllowed(id){
+    return !!(id && sellerAllowlist[id]);
+  }
   function sellerBlockSave(){
     writeJSON(SBLOCKF,sellerBlocklist);
   }
@@ -274,13 +294,14 @@ function createScanner(deps) {
     if(bstate.manualVerify||rt.stop) return {ok:0,fail:0,skipped:true};
     sprofBusy=true;
     let ok=0,fail=0,consecFail=0;
+    const okIds=[];
     try{
       const p=await ensurePage();
       /* 页面必须在 goofish 域下，window.lib.mtop 才存在。不在就放弃，等下一轮。 */
       const has=await p.evaluate(function(){
         try{ return !!(window.lib&&window.lib.mtop&&typeof window.lib.mtop.request==="function"); }catch(e){ return false; }
       }).catch(function(){ return false; });
-      if(!has) return {ok:0,fail:0,skipped:true};
+      if(!has) return {ok:0,fail:0,okIds:[],skipped:true};
       for(const sid of sids){
         if(rt.stop||bstate.manualVerify) break;
         let r=null;
@@ -303,7 +324,7 @@ function createScanner(deps) {
         }catch(e){ r={ok:false,why:String(e&&e.message||e).slice(0,80)}; }
         if(r&&r.ok){
           sellerProfiles[sid]={items:r.items,rates:r.rates,lvl:r.lvl,bq:r.bq,intro:r.intro,at:Date.now()};
-          ok++; consecFail=0;
+          ok++; consecFail=0; okIds.push(sid);
         }else{
           /* 失败不写缓存，下一轮会重新排队。连续 3 次失败说明被限了，整轮收手。 */
           fail++; consecFail++;
@@ -320,7 +341,7 @@ function createScanner(deps) {
     }
     /* 连败累加：整轮一个都没成、还失败了 3 次以上 → 记一笔，连续两轮就先歇着 */
     sprofFailRun = (fail>=3 && ok===0) ? (sprofFailRun+1) : 0;
-    return {ok:ok,fail:fail};
+    return {ok:ok,fail:fail,okIds:okIds};
   }
   /* 每轮扫完后调一次：只挑增量（缓存里没有的），限量，连败就跳过。 */
   async function probeSellerProfilesRound(){
@@ -350,6 +371,29 @@ function createScanner(deps) {
     if(!need.length) return;
     const r=await sellerProfileProbe(need);
     if(r.ok||r.fail) log("   [主页信号] 本轮查了 "+(r.ok+r.fail)+" 个卖家主页（成功 "+r.ok+"，失败 "+r.fail+"），累计已收录 "+Object.keys(sellerProfiles).length+" 个");
+    if(r.ok && Array.isArray(r.okIds) && r.okIds.length && cfg.autoBlockHardShops!==false){
+      const autoEntries=[];
+      for(const sid of r.okIds){
+        if(sellerBlocklist[sid] || sellerIsAllowed(sid)) continue;
+        const prof=sellerProfiles[sid];
+        if(!prof || !prof.bq) continue;
+        const sample=(rt.hits||[]).find(function(h){ return h && String(h.sellerId||"")===String(sid); });
+        autoEntries.push({
+          sellerId:sid,
+          name:(sample&&sample.seller)||"",
+          rate:(sample&&sample.sellerRate)||"",
+          deals:(sample&&sample.sellerDeals)||Number(prof.rates||0),
+          why:"自动:"+bqLabel(prof.bq),
+          auto:true
+        });
+      }
+      if(autoEntries.length){
+        const res=autoBlockHardSellers(autoEntries, null);
+        const names=autoEntries.slice(0,5).map(function(x){ return (x.name||x.sellerId.slice(0,6))+"["+x.why.replace(/^自动:/,"")+"]"; }).join("、");
+        log("🚫 [自动屏蔽·认证商户] 主页补查发现 "+res.added+" 个平台认证商户（"+names+(autoEntries.length>5?" 等":"")+"）"
+          +(res.hiddenMoved?("，已从列表撤出 "+res.hiddenMoved+" 条商品"):"")+"（可在「查看/解除屏蔽名单」随时撤销）");
+      }
+    }
     if(r.ok) updateSellerSuspects();
   }
   
@@ -404,40 +448,101 @@ function createScanner(deps) {
       freshInfo.autoBlockByName=cfg.autoBlockByName!==false;
       freshInfo.autoBlockByDeals=!!cfg.autoBlockByDeals;
       freshInfo.autoBlockByShop=cfg.autoBlockByShop!==false;
+      freshInfo.autoBlockHardShops=cfg.autoBlockHardShops!==false;
       freshInfo.autoBlockMinItems=Math.max(1,Number(cfg.autoBlockMinItems||40));
       freshInfo.shopProbed=Object.keys(sellerProfiles).length;
     }catch(e){}
   }
   /* 把某批卖家加进屏蔽名单；返回实际新增的条数。
-     list 项可以是 {sellerId,name,rate,deals}（来自 suspects / 卡片按钮），
+     list 项可以是 {sellerId,name,rate,deals,why,auto}（来自 suspects / 卡片按钮 / 铁证自动屏蔽），
      也可以是纯字符串 sellerId（卡片上拿不到 suspects 时用）。 */
-  function sellerBlockAdd(list){
+  function sellerBlockAdd(list, opts){
     let added=0;
+    let allowDirty=false;
     const now=Date.now();
+    const optAuto=!!(opts&&opts.auto);
+    const optWhy=(opts&&opts.why)||"";
+    const silentLog=!!(opts&&opts.silentLog);
     for(const s of (list||[])){
       if(!s) continue;
       const id=typeof s==="string"?s:s.sellerId;
       if(!id) continue;
+      const isAuto=(typeof s==="string")?optAuto:!!(s.auto||optAuto);
+      if(!isAuto && sellerAllowlist[id]){ delete sellerAllowlist[id]; allowDirty=true; }
       if(sellerBlocklist[id]) continue;
       const nm=typeof s==="string"?"":(s.name||"");
-      sellerBlocklist[id]={name:nm,rate:(s.rate||""),deals:(s.deals||0),at:now,why:"手动确认"};
+      const why=(typeof s==="string"?"":(s.why||""))||optWhy||(isAuto?"自动:铁证商贩":"手动确认");
+      const entry={name:nm,rate:(typeof s==="string"?"":(s.rate||"")),deals:(typeof s==="string"?0:(s.deals||0)),at:now,why:why};
+      if(isAuto) entry.auto=true;
+      sellerBlocklist[id]=entry;
       added++;
     }
+    if(allowDirty) sellerAllowSave();
     if(added){
       sellerBlockSave();
-      log("🚫 卖家屏蔽名单新增 "+added+" 个，合计 "+Object.keys(sellerBlocklist).length+" 个（已有记录当场按名单过滤，不清库）");
+      if(!silentLog) log("🚫 卖家屏蔽名单新增 "+added+" 个，合计 "+Object.keys(sellerBlocklist).length+" 个（已有记录当场按名单过滤，不清库）");
     }
     updateSellerSuspects();
     return added;
+  }
+  /* 铁证商贩自动屏蔽并收拢其已入库/本轮拦下的商品进 hidden（保证在名单页点「解除屏蔽」能无损捞回） */
+  function autoBlockHardSellers(entries, extraHiddenByKey){
+    if(!entries||!entries.length) return {added:0,hiddenMoved:0};
+    const added=sellerBlockAdd(entries,{auto:true,silentLog:true});
+    const appendHidden=function(bl, item){
+      if(!bl||!item||!item.itemId) return;
+      if(!Array.isArray(bl.hidden)) bl.hidden=[];
+      if(bl.hidden.some(function(x){ return x&&x.itemId===item.itemId; })) return;
+      bl.hidden.push(item);
+      if(bl.hidden.length>60) bl.hidden.splice(0, bl.hidden.length-60);
+    };
+    let hiddenMoved=0;
+    const keep=[];
+    for(const h of (rt.hits||[])){
+      const bl=sellerBlocked(h);
+      if(bl){
+        hiddenMoved++;
+        appendHidden(bl,h);
+      }else{
+        keep.push(h);
+      }
+    }
+    if(hiddenMoved){
+      rt.hits=keep;
+      try{ writeJSON(HITSF,rt.hits); }catch(e){}
+    }
+    let extraAdded=0;
+    if(extraHiddenByKey){
+      for(const k in extraHiddenByKey){
+        const bl=sellerBlocklist[k];
+        if(!bl) continue;
+        for(const it of (extraHiddenByKey[k]||[])){ appendHidden(bl,it); extraAdded++; }
+      }
+    }
+    if(added||hiddenMoved||extraAdded) sellerBlockSave();
+    updateSellerSuspects();
+    return {added:added,hiddenMoved:hiddenMoved};
   }
   /* 解除屏蔽。**注意：不在这里 delete 掉名单条目里的 hidden 数组**，
      因为路由那边要先读 hidden 才能把货放回列表 —— 顺序是：
      路由读 hidden → 恢复记录 → 调 sellerBlockDel 删键 → sellerBlockSave 落盘。 */
   function sellerBlockDel(ids){
     let del=0;
+    let allowDirty=false;
+    const now=Date.now();
     for(const id of (ids||[])){
-      if(sellerBlocklist[id]){ delete sellerBlocklist[id]; del++; }
+      const e=sellerBlocklist[id];
+      if(e){
+        /* 用户主动放行过曾被自动拉黑的卖家 → 记入放行白名单，避免后续扫货反复重拉黑 */
+        if(e.auto || String(e.why||"").indexOf("自动:")===0){
+          sellerAllowlist[id]=now;
+          allowDirty=true;
+        }
+        delete sellerBlocklist[id];
+        del++;
+      }
     }
+    if(allowDirty) sellerAllowSave();
     if(del) log("✅ 解除卖家屏蔽 "+del+" 个，剩 "+Object.keys(sellerBlocklist).length+" 个");
     updateSellerSuspects();
     return del;
@@ -1458,7 +1563,54 @@ function createScanner(deps) {
         TASK_STATUS[st.name]=st;
         /* 【2026-11-04】基线期合并自动屏蔽卖家日志：翻历史页时逐条打会刷屏。 */
         setSellerBlockSilent(!!(needDeep||seedPendingHas(task.name)));
-        const items=uniqRaw.filter(it=>localFilter(task,it));
+        const rawPassed=uniqRaw.filter(it=>localFilter(task,it));
+        /* 【第一档铁证商贩自动屏蔽】100% 本地内存计算，零额外网络请求：
+           对通过 localFilter 的商品核查 4 条铁证（平台认证商户 / 商贩硬行话 / ≥3号矩阵复制文案 / 强商家昵称），
+           命中直接拉黑并存入 hidden（不进列表、不推送，在「查看/解除屏蔽名单」可随时撤销且撤销后不再重拉黑）。 */
+        let items=rawPassed;
+        if(cfg.autoBlockSellers!==false && cfg.autoBlockHardShops!==false && rawPassed.length){
+          const corpus=[];
+          for(const h of (rt.hits||[])) corpus.push(h);
+          for(const k in sellerBlocklist){
+            const e=sellerBlocklist[k];
+            if(e&&Array.isArray(e.hidden)) for(const h of e.hidden) corpus.push(h);
+          }
+          for(const h of rawPassed) corpus.push(h);
+          const matrixIdx=buildMatrixIndex(corpus);
+          const kept=[];
+          const autoMap={};
+          const droppedByKey={};
+          let autoDropped=0;
+          for(const it of rawPassed){
+            const sid=String((it&&it.sellerId)||"").trim();
+            const nm=String((it&&it.seller)||"").trim();
+            const key=sid||(nm?("nick:"+nm):"");
+            if(!key || sellerIsAllowed(key) || (sid&&sellerIsAllowed(sid))){
+              kept.push(it);
+              continue;
+            }
+            const prof=sid?(sellerProfiles[sid]||null):null;
+            const reason=hardShopReasonOf(it, prof, matrixIdx);
+            if(!reason){
+              kept.push(it);
+              continue;
+            }
+            autoDropped++;
+            noteDrop("铁证商贩自动屏蔽", (nm||key.slice(0,8))+" · "+reason);
+            if(!autoMap[key]){
+              autoMap[key]={sellerId:key,name:nm,rate:it.sellerRate||"",deals:it.sellerDeals||0,why:"自动:"+reason,auto:true};
+            }
+            if(!droppedByKey[key]) droppedByKey[key]=[];
+            droppedByKey[key].push(it);
+          }
+          const autoEntries=Object.keys(autoMap).map(function(k){ return autoMap[k]; });
+          if(autoEntries.length){
+            const abRes=autoBlockHardSellers(autoEntries, droppedByKey);
+            const preview=autoEntries.slice(0,4).map(function(x){ return (x.name||x.sellerId.slice(0,6))+"["+x.why.replace(/^自动:/,"")+"]"; }).join("、");
+            log("   🚫 [自动屏蔽·铁证商贩] 拦下 "+autoDropped+" 条商品，新增自动拉黑 "+abRes.added+" 个卖家（"+preview+(autoEntries.length>4?" 等":"")+"；名单页可随时撤销）");
+          }
+          items=kept;
+        }
         /* 【修「依然有错」：两个新鲜度口径必须分开说，别再混成一个数字】
            旧版这里只打一个 st.newestAgoMinutes，它来自 L2226 的 uniqRaw 全体，
            包含被 localFilter 挡掉的游戏道具、AirPods、64G 机。
@@ -2179,6 +2331,7 @@ function createScanner(deps) {
     __seedPending,
     deepState,
     sellerBlocklist,
+    sellerAllowlist,
     sellerProfiles,
     getRemoteStatus: () => remoteStatus,
     regionLabel,

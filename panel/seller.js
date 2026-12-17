@@ -111,7 +111,9 @@
       if (candPage) candPage.style.display = 'none';
       blockedPage.style.display = 'block';
       fetch('/__scan/sellerblock?t=' + Date.now()).then(function (r) { return r.json(); }).then(function (j) {
-        var list = (j && j.blocked) || [];
+        var list = ((j && j.blocked) || []).slice().sort(function (a, b) {
+          return (Number(b && b.at) || 0) - (Number(a && a.at) || 0);
+        });
         if (!list.length) {
           blockedPage.innerHTML = '<div class="sb-s">当前没有已屏蔽的卖家</div>'
             + '<div class="sb-act"><button class="sb-btn" id="__scan_sb_back">返回候选</button></div>';
@@ -120,16 +122,18 @@
           return;
         }
         var rows = list.map(function (s2) {
-          return '<label class="sb-item" data-sbnm="' + esc(s2.name || '') + '"><input type="checkbox" value="' + esc(s2.sellerId) + '" data-name="' + esc(s2.name || '') + '">'
+          var whyTxt = String(s2.why || '').trim();
+          return '<label class="sb-item" data-sbnm="' + esc((s2.name || '') + ' ' + whyTxt) + '"><input type="checkbox" value="' + esc(s2.sellerId) + '" data-name="' + esc(s2.name || '') + '">'
             + '<span class="sb-nm">' + esc(s2.name || ('卖家 ' + String(s2.sellerId).slice(0, 6))) + '</span>'
+            + (whyTxt ? '<span class="sb-why">' + esc(whyTxt) + '</span>' : '')
             + (((Number(s2.deals) || 0) > 0 && s2.rate) ? '<span class="sb-rt">' + esc(s2.rate) + '</span>' : '')
             + (((Number(s2.deals) || 0) > 0) ? '<span class="sb-dl">' + Number(s2.deals) + ' 评价</span>' : '')
             /* 已经屏蔽错了也能先看一眼再决定放不放出来 */
             + (s2.sellerId ? '<button type="button" class="sb-look" data-look="' + esc(s2.sellerId) + '" data-lookname="' + esc(s2.name || '') + '">看主页</button>' : '')
             + '</label>';
         }).join('');
-        blockedPage.innerHTML = '<div class="sb-s">已屏蔽 <b>' + list.length + '</b> 个卖家 —— 勾选想放出来的，点下面的按钮解除（解除后当初撤掉的商品会原样回到列表）</div>'
-          + '<div class="sb-qrow"><input type="text" class="sb-q2" placeholder="按昵称筛选这 ' + list.length + ' 个已屏蔽卖家…"><span class="sb-qcnt2"></span></div>'
+        blockedPage.innerHTML = '<div class="sb-s">已屏蔽 <b>' + list.length + '</b> 个卖家（按最近屏蔽时间排在前面）—— 勾选想放出来的，点下面的按钮解除（解除后当初撤掉的商品会原样回到列表，且自动屏蔽不再重复拉黑）</div>'
+          + '<div class="sb-qrow"><input type="text" class="sb-q2" placeholder="按昵称或屏蔽原因筛选这 ' + list.length + ' 个已屏蔽卖家…"><span class="sb-qcnt2"></span></div>'
           + '<div class="sb-list">' + rows + '</div>'
           + '<div class="sb-act"><button class="sb-btn" id="__scan_sb_un_all">全选</button>'
           + '<button class="sb-btn" id="__scan_sb_un_none">全不选</button>'
@@ -287,6 +291,8 @@
       if (shop && shop.rates != null) h.push('<span class="k">评价</span><b>' + shop.rates + ' 条</b>');
       if (shop && shop.lvl) h.push('<span class="k">等级</span><b>' + esc(String(shop.lvl)) + '</b>');
       if (shop && shop.bq === 'licensedOperation') h.push('<span class="tag-warn">持证经营</span>');
+      else if (shop && shop.bq === 'selfEmployed') h.push('<span class="tag-warn">个体工商户</span>');
+      else if (shop && shop.bq) h.push('<span class="tag-warn">平台认证商户</span>');
       if (d.blocked) h.push('<span class="tag-bad">已在屏蔽名单</span>');
       h.push('</div>');
       /* --- 简介 --- */

@@ -136,6 +136,131 @@ function sellerNameLooksShop(name) {
   return /数码|通讯|手机|回收|置换|优品|严选|科技|商行|旗舰|专卖|批发|维修|电子|商城|店|配件|靓机|二手|当铺|典当|通讯行/.test(s);
 }
 
+/* ============================================================================
+ * 铁证级商贩识别（Tier 1 自动屏蔽）与疑似矩阵话术（Tier 2 人工候选）
+ * ----------------------------------------------------------------------------
+ * 100% 本地纯计算，零额外网络请求（不增加任何风控风险）。
+ *   Tier 1 四条铁证（命中任一即可在扫货时直接自动屏蔽，并记录原因、随时可撤销）：
+ *     ① 平台认证商户（seller-profile 里的 businessQuality.type：企业持证 / 个体工商户）
+ *     ② 商贩硬行话（不撕标 / 7天退换 / 店铺质保 / 发货前实拍视频 / 顺丰补差 / 批发回收 / 实体店话术）
+ *     ③ 跨号复制矩阵文案（去掉闲鱼官方默认尾注、AI 帮写套话与机型参数后，≥3 个不同 sellerId 共用同一段 ≥22 字文案）
+ *     ④ 强商家昵称（排除「数码宝贝」「科技感」等常见普通网名后的高置信度商家词）
+ *   Tier 2 软信号组合（≥2 项同时出现 → 不自动屏蔽，只送进顶部「疑似商贩」候选栏供人工确认）。
+ * ========================================================================== */
+function bqLabel(bq) {
+  const s = String(bq || '').trim();
+  if (!s) return '';
+  if (s === 'licensedOperation') return '企业持证商户';
+  if (s === 'selfEmployed') return '个体工商户';
+  return '平台认证商户';
+}
+
+const HARD_TITLE_RULES = [
+  { name: '防拆/不撕标', re: /不撕标|撕标不退|拆标不退|防拆标/ },
+  { name: '7天退换售后', re: /(?:7|七)\s*天(?:内)?(?:可|支持)?(?:协商)?(?:无理由)?退换|质量问题.{0,6}(?:可|支持)?(?:协商)?退换/ },
+  { name: '店铺质保', re: /(?:店铺|本店|商家|售后|免费|提供|支持)质保|(?:^|[^官苹原厂在])质保\s*(?:\d+\s*(?:天|个月|月|年)|(?:七|十五|三十|半|一|三|六)(?:天|个月|月|年))|店保(?:修)?\s*(?:\d+|一|两|三|六|半)/ },
+  { name: '发货前实拍视频', re: /发货前(?:可)?(?:提供|发|拍|录|录制)(?:实拍|验机|细节)视频|下单(?:后)?(?:可)?(?:提供|发|拍)实拍视频/ },
+  { name: '顺丰补差', re: /顺丰(?:需)?补差|补差(?:价)?发顺丰/ },
+  { name: '批发/回收/代理', re: /两台起|多台起|批发价|同行拿货|一手货源|招代理|支持批发|大量现货|量大从优|批量出货|回收置换|高价回收|全国回收/ },
+  { name: '实体店话术', re: /实体店(?:直营|发货|出货|现货|保修|质保|保障|经营|销售)|本(?:店|铺)(?:所有|全部|承诺|专注|主营)/ }
+];
+
+function titleHardShopMatch(title) {
+  const t = String(title || '');
+  if (!t) return '';
+  for (let i = 0; i < HARD_TITLE_RULES.length; i++) {
+    if (HARD_TITLE_RULES[i].re.test(t)) return HARD_TITLE_RULES[i].name;
+  }
+  return '';
+}
+
+const STRONG_SHOP_NAME_RE = /(?:小店|专营店?|专卖店?|旗舰店?|数码(?!宝贝)|通讯行?|回收|批发|商行|二手机|二手手机|二手数码|靓机|当铺|典当|手机店|手机铺|手机行|手机工作室|手机维修|科技(?!感)|严选|优品|优选|寄卖|机铺|数码馆|数码城|数码港|数码汇|货源|档口)/i;
+
+function strongShopNameMatch(name) {
+  const s = String(name || '').trim();
+  if (!s) return false;
+  return STRONG_SHOP_NAME_RE.test(s);
+}
+
+/* 跨号复制矩阵文案：先剔除闲鱼官方默认尾注、AI 帮写常见收尾句和机型/容量/颜色参数，避免把正常个人卖家当矩阵 */
+const MATRIX_BOILERPLATE_RE = /感兴趣的话点.?我想要.?和我私聊吧[~～!！。.]*|喜欢就点.?我想要.?和我私聊吧[~～!！。.]*|想要的话点.?我想要.?和我私聊[~～!！。.]*|支持同城自提|同城可自提|外地(?:可发)?顺丰到付|顺丰到付|支持邮寄|支持包邮|价格可聊|价格好聊|喜欢直接拍|喜欢私聊|细节图?私聊发?|单机出无配件|仅单机|插卡即用|账号已退|id已退|支持恢复出厂设置|功能全?正常|屏幕显示正常|触控灵敏|触摸灵敏|系统流畅不卡|拍照清晰|面容解锁灵敏|主板原装无拆修|正常使用痕迹|诚心要的来|大刀勿扰|记者勿扰|到手刀勿扰|非诚勿扰|不支持七天无理由|售出不退不换|二手物品售出不退不换/gi;
+const MATRIX_SPEC_RE = /#[^\s#]{1,20}|iphone|苹果|pro\s*max|xs\s*max|plus|mini|air|ipad|pro|max|xs|xr|se|国行|美版|港版|日版|韩版|欧版|双卡|单卡|全网通|无锁|有锁|原装|未拆封|官方|正品|\d+\s*(?:gb?|tb?|g|t)|1[1-9]|黑色|白色|金色|银色|蓝色|紫色|绿色|红色|粉色|灰色|原色|沙漠金|远峰蓝|暗夜紫|午夜色|星光色|钛金属/gi;
+
+function cleanMatrixBody(title) {
+  let s = String(title || '');
+  s = s.replace(MATRIX_BOILERPLATE_RE, ' ');
+  s = s.replace(MATRIX_SPEC_RE, ' ');
+  s = s.replace(/[^\u4e00-\u9fa5a-zA-Z]/g, '').toLowerCase();
+  return s;
+}
+
+function matrixShinglesOf(title) {
+  const clean = cleanMatrixBody(title);
+  const out = [];
+  if (clean.length < 22) return out;
+  for (let i = 0; i <= clean.length - 22; i += 6) {
+    out.push(clean.slice(i, i + 22));
+  }
+  const tail = clean.slice(-22);
+  if (out[out.length - 1] !== tail) out.push(tail);
+  return out;
+}
+
+function buildMatrixIndex(items) {
+  const shMap = new Map();
+  for (const h of (items || [])) {
+    if (!h) continue;
+    const sid = String(h.sellerId || '').trim();
+    if (!sid) continue;
+    const shs = matrixShinglesOf(h.title);
+    for (let i = 0; i < shs.length; i++) {
+      let set = shMap.get(shs[i]);
+      if (!set) { set = new Set(); shMap.set(shs[i], set); }
+      set.add(sid);
+    }
+  }
+  return shMap;
+}
+
+function matrixTemplateMatch(item, matrixIndex, minSellers) {
+  if (!item || !matrixIndex || !matrixIndex.size) return 0;
+  const sid = String(item.sellerId || '').trim();
+  if (!sid) return 0;
+  const need = Math.max(2, Number(minSellers || 3));
+  const shs = matrixShinglesOf(item.title);
+  let best = 0;
+  for (let i = 0; i < shs.length; i++) {
+    const set = matrixIndex.get(shs[i]);
+    if (set && set.size >= need && set.size > best) best = set.size;
+  }
+  return best;
+}
+
+/* Tier 2 软信号组合（假装女生/个人卖家的常见矩阵话术，命中 ≥2 条仅进人工候选栏，不自动屏蔽） */
+function matrixSoftHits(title) {
+  const t = String(title || '');
+  if (!t) return [];
+  const hits = [];
+  if (/出片|自带磨皮|奶油感|氛围感|复古感|自带美颜|磨皮感/.test(t)) hits.push('出片磨皮话术');
+  if (/宝子|宝宝们|私信我鸭|滴滴我看|问价不买也没关系|欢迎来撩/.test(t)) hits.push('引流口癖');
+  if (/(?:本来|当初|之前)买来(?:专门)?拍照|只出给个人|贩子勿扰|商贩勿扰/.test(t)) hits.push('伪个人话术');
+  const tags = t.match(/#[^\s#]{2,18}/g) || [];
+  if (tags.length >= 3) hits.push('多话题引流');
+  if (/包邮/.test(t) && /(?:退换|验机|补差|运费险)/.test(t)) hits.push('包邮退换验机');
+  return hits;
+}
+
+function hardShopReasonOf(item, prof, matrixIndex) {
+  if (!item) return '';
+  if (prof && prof.bq) return bqLabel(prof.bq);
+  const hm = titleHardShopMatch(item.title);
+  if (hm) return '商贩硬行话(' + hm + ')';
+  const peers = matrixTemplateMatch(item, matrixIndex, 3);
+  if (peers >= 3) return '矩阵复制文案(' + peers + '号同词)';
+  if (strongShopNameMatch(item.seller)) return '强商家昵称';
+  return '';
+}
+
 function createFilter(deps) {
   const d = deps || {};
   const REGION_IDX = buildRegionIndex(d.regions || []);
@@ -406,11 +531,13 @@ function createFilter(deps) {
       if (!ts || ts < cut) return;
       const key = h.sellerId || ('nick:' + (h.seller || ''));
       if (key === 'nick:' || key === 'nick:undefined') return;
-      if (!m[key]) m[key] = { name: h.seller || '', count: 0, rate: h.sellerRate || '', deals: h.sellerDeals || 0, newest: ts };
+      if (!m[key]) m[key] = { name: h.seller || '', count: 0, rate: h.sellerRate || '', deals: h.sellerDeals || 0, newest: ts, softHits: [] };
       m[key].count++;
       if (ts > m[key].newest) m[key].newest = ts;
       if (h.sellerRate) m[key].rate = h.sellerRate;
       if (h.sellerDeals) m[key].deals = h.sellerDeals;
+      const sh = matrixSoftHits(h.title);
+      if (sh.length > m[key].softHits.length) m[key].softHits = sh;
     };
     for (const h of hits) eat(h);
     for (const k in sellerBlocklist) {
@@ -429,10 +556,14 @@ function createFilter(deps) {
       if (useShop) {
         prof = sellerProfiles[k] || null;
         if (prof) {
+          if (prof.bq) why.push(bqLabel(prof.bq));
           const it = Number(prof.items || 0);
           if (it >= minItems) why.push('主页 ' + it + ' 件在售');
           else if (sellerIntroLooksShop(prof.intro)) why.push('简介像商家');
         }
+      }
+      if (e.softHits && e.softHits.length >= 2) {
+        why.push('疑似矩阵话术(' + e.softHits.slice(0, 2).join('+') + ')');
       }
       if (!why.length) continue;
       out.push({
@@ -474,6 +605,15 @@ function createFilter(deps) {
     sellerBlockWordsOf,
     sellerIntroLooksShop,
     sellerNameLooksShop,
+    bqLabel,
+    titleHardShopMatch,
+    strongShopNameMatch,
+    cleanMatrixBody,
+    matrixShinglesOf,
+    buildMatrixIndex,
+    matrixTemplateMatch,
+    matrixSoftHits,
+    hardShopReasonOf,
     computeSellerSuspects,
     resetDropStats,
     noteDrop,
@@ -506,5 +646,16 @@ module.exports = {
   blockWordsOf,
   sellerBlockWordsOf,
   sellerIntroLooksShop,
-  sellerNameLooksShop
+  sellerNameLooksShop,
+  bqLabel,
+  HARD_TITLE_RULES,
+  titleHardShopMatch,
+  STRONG_SHOP_NAME_RE,
+  strongShopNameMatch,
+  cleanMatrixBody,
+  matrixShinglesOf,
+  buildMatrixIndex,
+  matrixTemplateMatch,
+  matrixSoftHits,
+  hardShopReasonOf
 };

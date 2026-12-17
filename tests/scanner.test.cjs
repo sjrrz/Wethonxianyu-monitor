@@ -323,4 +323,132 @@ describe('src/scanner.cjs · 推送配置掩码、合并与商贩名单管理', 
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('scanOnce 自动屏蔽第一档铁证商贩、不进列表、支持解除屏蔽并记住放行白名单', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xy-autoblock-test-'));
+    const st = createStorage({ dataDir: dir, silentConsole: true });
+    const now = Date.now();
+    const cfg = {
+      tasks: [{ name: '测试任务', keyword: '苹果', enabled: true, maxPrice: 2000 }],
+      incrementalPages: 1,
+      deepSweep: false,
+      freshMaxAgeHours: 24,
+      showExistingOnFirstRun: true,
+      autoBlockSellers: true,
+      autoBlockHardShops: true,
+      notify: { enabled: false, channels: {} }
+    };
+    let hits = [];
+    const seen = {};
+    const mkItem = (id, sellerId, seller, title) => ({
+      itemId: id, task: '测试任务', keyword: '苹果', title,
+      price: 900, priceText: '¥900', area: '桂林', seller, sellerId,
+      publishTime: now - 60000, publishTimeAdjusted: now - 60000,
+      publishAt: st.fmtPublishAt(now - 60000), ageMinutes: 1,
+      url: 'https://www.goofish.com/item?id=' + id, foundAt: new Date(now).toISOString()
+    });
+    const batch = [
+      mkItem('good_1', 'u_good', '普通个人', '自用苹果xsmax 256g 无拆修'),
+      mkItem('bad_bq', 'u_bq', '屋檐下的小欣子', '个人闲置xsmax 256g 成色好'),
+      mkItem('bad_word', 'u_word', '呆萌布偶', '急出xsmax 256g，发货前提供实拍视频，顺丰补差'),
+      mkItem('bad_name', 'u_name', '馨馨iPhone小店', '闲置自用xsmax 256g')
+    ];
+    let roundItems = batch;
+    const scanner = createScanner({
+      DATA: dir,
+      DESCCF: path.join(dir, 'desc-cache.json'),
+      HITSF: path.join(dir, 'hits.json'),
+      SEENF: path.join(dir, 'seen.json'),
+      WORDF: path.join(dir, 'word-hits.json'),
+      CATALOG: { quickFilters: [], sorts: [], priceSorts: [] },
+      TASK_STATUS: {},
+      cfg,
+      freshInfo: {},
+      bstate: { pageMeta: {}, lastSearchMeta: {}, staleRounds: 0, sessionRebuilds: 0 },
+      throttle: { level: 0, until: 0, reason: '', count: 0 },
+      seen,
+      descCache: {},
+      notifyLayer,
+      priceMemory,
+      rt: {
+        get baselineDone() { return true; }, set baselineDone(_v) {},
+        get hits() { return hits; }, set hits(v) { hits = v; },
+        get lastUpdate() { return ''; }, set lastUpdate(_v) {},
+        get netErrRounds() { return 0; }, set netErrRounds(_v) {},
+        get signFailRounds() { return 0; }, set signFailRounds(_v) {},
+        get tokenFail() { return 0; }, set tokenFail(_v) {},
+        get tokenWarn() { return false; }, set tokenWarn(_v) {},
+        get writeRound() { return 0; }, set writeRound(_v) {},
+        get holdOn() { return false; },
+        get stop() { return false; }
+      },
+      log: () => {},
+      readJSON: st.readJSON,
+      writeJSON: st.writeJSON,
+      capHits: st.capHits,
+      parsePublishAt: st.parsePublishAt,
+      publishMsOf: st.publishMsOf,
+      sleep: async () => {},
+      nap: async () => {},
+      isNetErr: () => false,
+      netErrBrief: (m) => String(m || ''),
+      holdSet: () => {},
+      withPageLock: (_l, fn) => fn(),
+      ensurePage: async () => null,
+      callSearch: async (_task, pg) => (pg === 1 ? roundItems : []),
+      getDesc: async () => null,
+      saveCookies: async () => 0,
+      checkLogin: async () => {},
+      closeBrowserQuiet: async () => {},
+      bringPageToFront: async () => {},
+      screenshotPage: async () => false,
+      pageLooksChallenged: async () => false,
+      detectShortfall: () => null,
+      detectShortfallForBaseline: () => null,
+      localFilter: (_task, it) => !scanner.sellerBlocked(it),
+      blockWordsOf: () => [],
+      computeSellerSuspects: () => [],
+      sellerIntroLooksShop: () => false,
+      sellerNameLooksShop: () => false,
+      resetDropStats: () => {},
+      dropStatsLine: () => '',
+      dropPassLine: () => '',
+      noteWordHit: () => {},
+      pruneWordHits: () => {},
+      getWordHits: () => ({}),
+      setSellerBlockSilent: () => {},
+      getSellerBlockSilentCount: () => 0
+    });
+    // 预置 u_bq 为平台认证个体工商户
+    scanner.sellerProfiles.u_bq = { items: 39, rates: 495, lvl: 'L6', bq: 'selfEmployed', intro: '', at: now };
+    try {
+      const r1 = await scanner.scanOnce();
+      assert.equal(r1.fresh, 1, '只有正常个人卖家的 1 条应进入列表');
+      assert.deepEqual(hits.map((x) => x.itemId), ['good_1']);
+      assert.equal(scanner.sellerBlocklist.u_bq.why, '自动:个体工商户');
+      assert.equal(scanner.sellerBlocklist.u_bq.auto, true);
+      assert.equal(scanner.sellerBlocklist.u_bq.hidden.length, 1);
+      assert.match(scanner.sellerBlocklist.u_word.why, /^自动:商贩硬行话/);
+      assert.equal(scanner.sellerBlocklist.u_name.why, '自动:强商家昵称');
+
+      // 用户手动解除 u_word 屏蔽后，记入放行白名单，下一轮扫到同一卖家不再被自动重拉黑
+      scanner.sellerBlockDel(['u_word']);
+      assert.equal(scanner.sellerBlocklist.u_word, undefined);
+      assert.ok(scanner.sellerAllowlist.u_word > 0, '手动解除自动屏蔽的卖家应进入放行白名单');
+
+      roundItems = [mkItem('bad_word_2', 'u_word', '呆萌布偶', '又发一台xsmax，发货前提供实拍视频')];
+      const r2 = await scanner.scanOnce();
+      assert.equal(r2.fresh, 1, '放行白名单里的卖家下一轮不应再被自动屏蔽');
+      assert.equal(scanner.sellerBlocklist.u_word, undefined);
+
+      // 关闭开关 autoBlockHardShops=false 时，铁证商贩也不再自动屏蔽
+      cfg.autoBlockHardShops = false;
+      roundItems = [mkItem('bad_new', 'u_new_shop', '华强数码工作机', '不撕标 7天无理由退换')];
+      const r3 = await scanner.scanOnce();
+      assert.equal(r3.fresh, 1);
+      assert.equal(scanner.sellerBlocklist.u_new_shop, undefined);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

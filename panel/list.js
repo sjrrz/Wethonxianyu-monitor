@@ -261,7 +261,8 @@
         var crit = [];
         if (fx.autoBlockOn !== false) crit.push('最近 ' + (fx.autoBlockDays || 7) + ' 天内 ≥ ' + (fx.autoBlockMin || 5) + ' 条');
         if (fx.autoBlockByName !== false) crit.push('昵称像商家且 ≥ 2 条');
-        if (fx.autoBlockByShop !== false) crit.push('主页 ≥ ' + (fx.autoBlockMinItems || 40) + ' 件在售或简介像商家');
+        if (fx.autoBlockByShop !== false) crit.push('主页 ≥ ' + (fx.autoBlockMinItems || 40) + ' 件在售/认证商户/简介像商家');
+        crit.push('疑似矩阵话术');
         if (fx.autoBlockByDeals) crit.push('评价数多');
         var critTxt = crit.length ? ('满足 ' + crit.join(' 或 ') + ' 的卖家') : '卖家';
         /* 【折叠判据】拿上次见过的候选 ID 集合做差集：有几张新面孔就标「新增 N」并强制展开一次。
@@ -298,7 +299,8 @@
               /* 同上：0%好评是"没开小店标签"的哨兵值，不是真差评，不展示 */
               var rate = ((Number(s.deals) || 0) > 0 && s.rate) ? (' · 好评率 ' + esc(s.rate)) : '';
               var deals = ((Number(s.deals) || 0) > 0) ? (' · ' + Number(s.deals) + ' 条评价') : '';
-              var shop = (s.shopItems != null) ? ('<span class="sb-dl">主页 ' + s.shopItems + ' 件' + (s.shopBq === 'licensedOperation' ? '·持证' : '') + '</span>') : '';
+              var bqTag = s.shopBq === 'licensedOperation' ? '·持证' : (s.shopBq === 'selfEmployed' ? '·个体户' : (s.shopBq ? '·认证' : ''));
+              var shop = (s.shopItems != null) ? ('<span class="sb-dl">主页 ' + s.shopItems + ' 件' + bqTag + '</span>') : '';
               var intro = s.shopIntro ? ('<span class="sb-dl" style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(s.shopIntro) + '">“' + esc(String(s.shopIntro).slice(0, 18)) + '”</span>') : '';
               return '<label class="sb-item" data-sbnm="' + esc(s.name || '') + '"><input type="checkbox" value="' + esc(s.sellerId) + '" data-name="' + esc(s.name || '') + '" data-rate="' + esc(s.rate || '') + '" data-deals="' + (s.deals || 0) + '" checked>'
                 + '<span class="sb-nm">' + esc(s.name || ('卖家 ' + String(s.sellerId).slice(0, 6))) + '</span>'

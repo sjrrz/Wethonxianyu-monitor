@@ -341,6 +341,7 @@ cfg.startMode=(String(cfg.startMode||"")==="auto")?"auto":"hold";
    空 = 关闭。程序启动时 + 每隔几小时检查一次，读到 status:"down" 就自动暂停扫描并在面板弹红条，
    并推一条告警到手机；status:"notice" 只提示不停用；读不到 / 格式错 / status:"ok" 都当正常。 */
 if(cfg.remoteStatusUrl==null) cfg.remoteStatusUrl="";
+if(cfg.autoBlockHardShops==null) cfg.autoBlockHardShops=true;
 const seen=readJSON(SEENF,{});
 let hits=readJSON(HITSF,[]);
 /* 面板上的"标记看过/恢复未读"是高频小改动：合并 300ms 内的多次点击只落盘一次，
@@ -635,7 +636,7 @@ const scannerMod = createScanner({
   detectShortfall, detectShortfallForBaseline,
   localFilter, blockWordsOf, computeSellerSuspects,
   sellerIntroLooksShop, sellerNameLooksShop,
-  resetDropStats, dropStatsLine, dropPassLine,
+  resetDropStats, noteDrop, dropStatsLine, dropPassLine,
   noteWordHit, pruneWordHits, getWordHits,
   setSellerBlockSilent, getSellerBlockSilentCount
 });

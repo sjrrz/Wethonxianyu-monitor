@@ -11,7 +11,14 @@ const {
   tagStorage,
   deviceTitle,
   sellerNameLooksShop,
-  sellerIntroLooksShop
+  sellerIntroLooksShop,
+  bqLabel,
+  titleHardShopMatch,
+  strongShopNameMatch,
+  buildMatrixIndex,
+  matrixTemplateMatch,
+  matrixSoftHits,
+  hardShopReasonOf
 } = require('../src/filter.cjs');
 
 const REGIONS = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'regions.json'), 'utf8'));
@@ -139,5 +146,57 @@ describe('src/filter.cjs · 商贩三路信号识别', () => {
     assert.match(suspects[0].why, /主页 120 件在售/);
     assert.equal(suspects[1].sellerId, 'sB');
     assert.match(suspects[1].why, /主页 80 件在售/);
+  });
+
+  it('铁证级识别（Tier 1）精准命中 4 类商贩铁证，不误杀正常个人卖家', () => {
+    // 1) 平台认证商户
+    assert.equal(bqLabel('selfEmployed'), '个体工商户');
+    assert.equal(bqLabel('licensedOperation'), '企业持证商户');
+    assert.equal(hardShopReasonOf({ sellerId: 's1', seller: '屋檐下的小欣子', title: '个人闲置xsmax 256g' }, { bq: 'selfEmployed' }, null), '个体工商户');
+
+    // 2) 商贩硬行话（命中 4 个样本中的不撕标/发货前实拍视频/7天退换等，且不误伤个人卖家）
+    assert.equal(titleHardShopMatch('支持邮寄包邮，不撕标。质量问题7天内可协商退换'), '防拆/不撕标');
+    assert.equal(titleHardShopMatch('发货前提供实拍视频，默发圆通，顺丰补差'), '发货前实拍视频');
+    assert.equal(titleHardShopMatch('纯原无修，店保365天本地面交'), '店铺质保');
+    assert.equal(titleHardShopMatch('个人自用无拆修，官网在保，发货前视频确认，售出不退不换'), '');
+    assert.equal(titleHardShopMatch('自用苹果14 Pro 256G，原装无修，支持同城自提'), '');
+
+    // 3) 强商家昵称（排除「数码宝贝」「科技感」等普通网名）
+    assert.equal(strongShopNameMatch('馨馨iPhone小店'), true);
+    assert.equal(strongShopNameMatch('华强数码工作机'), true);
+    assert.equal(strongShopNameMatch('数码宝贝'), false);
+    assert.equal(strongShopNameMatch('科技感小猫'), false);
+    assert.equal(strongShopNameMatch('爱吃草莓的橘子'), false);
+
+    // 4) 跨号复制矩阵文案（>=3 不同账号共用非官方套话长文命中；闲鱼官方默认尾注与 AI 帮写套话不误判）
+    const tpl = 'iPhone Xs Max 256G 银色 之前买来专门拍照的，原相机有实况，自带磨皮感，日常拍人拍景都挺出片。自己一直备用的机子，现在闲置出。';
+    const aiBoiler = '苹果13 Pro 256G 国行双卡，功能全正常，插卡即用，账号已退，支持同城自提，外地顺丰到付，喜欢直接拍，感兴趣的话点“我想要”和我私聊吧～';
+    const corpus = [
+      { sellerId: 'm1', title: tpl },
+      { sellerId: 'm2', title: tpl },
+      { sellerId: 'm3', title: tpl },
+      { sellerId: 'p1', title: aiBoiler },
+      { sellerId: 'p2', title: aiBoiler },
+      { sellerId: 'p3', title: aiBoiler },
+      { sellerId: 'p4', title: aiBoiler }
+    ];
+    const idx = buildMatrixIndex(corpus);
+    assert.equal(matrixTemplateMatch({ sellerId: 'm1', title: tpl }, idx, 3), 3);
+    assert.equal(matrixTemplateMatch({ sellerId: 'p1', title: aiBoiler }, idx, 3), 0);
+  });
+
+  it('软信号组合（Tier 2）只进疑似商贩候选栏，不触发铁证级自动屏蔽', () => {
+    const now = Date.now();
+    const softTitle = '出个人自用xsmax，拍照自带磨皮很出片！喜欢的宝子私信我鸭～ #拍照神器 #复古滤镜 #苹果手机';
+    assert.ok(matrixSoftHits(softTitle).length >= 2);
+    assert.equal(hardShopReasonOf({ sellerId: 'sSoft', seller: '芝士饱饱', title: softTitle }, null, null), '');
+
+    const f = makeFilter({
+      hits: [{ itemId: 'soft1', sellerId: 'sSoft', seller: '芝士饱饱', title: softTitle, publishTime: now - 1000 }]
+    });
+    const suspects = f.computeSellerSuspects();
+    assert.equal(suspects.length, 1);
+    assert.equal(suspects[0].sellerId, 'sSoft');
+    assert.match(suspects[0].why, /疑似矩阵话术/);
   });
 });
