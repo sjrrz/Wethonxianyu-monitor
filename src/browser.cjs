@@ -300,7 +300,7 @@ function createBrowser(deps) {
     if (state.loginSess && state.loginSess.ctx) return state.loginSess;
     loginSessClose();
     const args = ['--ignore-certificate-errors', '--no-sandbox', '--disable-blink-features=AutomationControlled',
-      '--headless=new', '--window-size=1280,900', '--disk-cache-size=268435456'];
+      '--hide-crash-restore-bubble', '--headless=new', '--window-size=1280,900', '--disk-cache-size=268435456'];
     const c = await chromium.launchPersistentContext(LOGINPROF, {
       headless: false, userAgent: UA, locale: 'zh-CN', viewport: { width: 1440, height: 1000 },
       deviceScaleFactor: 3,
@@ -474,7 +474,7 @@ function createBrowser(deps) {
       const headed = cfg.headless !== true;
       const noWindow = (cfg.noWindow !== false) && !state.VISIBLE_OVERRIDE;
       const args = ['--ignore-certificate-errors', '--no-sandbox', '--disable-blink-features=AutomationControlled',
-        '--disk-cache-size=268435456'];
+        '--hide-crash-restore-bubble', '--disk-cache-size=268435456'];
       if (headed && noWindow) args.push('--headless=new', '--window-size=1280,900');
       else if (headed) args.push('--window-size=1280,860', '--window-position=40,40');
       state.ctx = await chromium.launchPersistentContext(path.join(DATA, 'browser-profile'), {
@@ -567,6 +567,19 @@ function createBrowser(deps) {
         const t = ((document.body && document.body.innerText) || '');
         if (/请依次连出|拖动滑块|安全验证|点击完成验证|验证失败|滑块验证/.test(t)) return true;
         return !!(document.querySelector('.nc-container,.nc_iconfont,.nc_wrapper,#baxia-dialog-content,iframe[src*="punish"],iframe[src*="captcha"]'));
+      });
+    } catch (e) { return false; }
+  }
+
+  /* 区分「真滑块验证」和「会话过期弹登录框」：避免把 24 小时掉登录当成限流反复弹 Chrome 窗口 */
+  async function pageLooksLoggedOut() {
+    try {
+      if (!state.page || state.page.isClosed()) return false;
+      return await state.page.evaluate(() => {
+        const t = ((document.body && document.body.innerText) || '');
+        if (/短信登录|密码登录|手机扫码安全登录|闲鱼APP扫码/.test(t)) return true;
+        if (document.querySelector('[class*="login-modal"],[class*="loginDialog"],iframe[src*="passport.goofish.com"],iframe[src*="login.taobao.com"]')) return true;
+        return false;
       });
     } catch (e) { return false; }
   }
@@ -870,6 +883,7 @@ function createBrowser(deps) {
     ensurePage,
     checkLogin,
     pageLooksChallenged,
+    pageLooksLoggedOut,
     buildRequest: (task) => buildRequest(task, CATALOG),
     filterTreeLoad,
     filterTreeSave,

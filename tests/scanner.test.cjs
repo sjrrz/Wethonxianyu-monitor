@@ -451,4 +451,98 @@ describe('src/scanner.cjs · 推送配置掩码、合并与商贩名单管理', 
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('基线第 1 页撞 RGV587 时绝不把进度重置回第 1 页，且掉登录弹窗时自动暂停不弹滑块窗口', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xy-rgv-regress-'));
+    const st = createStorage({ dataDir: dir, silentConsole: true });
+    const task = { name: '基线任务', keyword: '苹果', enabled: true };
+    const sig = sigOfTask(task);
+    // 预置基线进度已在第 33 页
+    st.writeJSON(path.join(dir, 'deep-progress.json'), {
+      基线任务: { sig, nextPage: 33, maxPages: 50, at: new Date().toISOString() }
+    });
+    st.writeJSON(path.join(dir, 'seed-pending.json'), { 基线任务: 1 });
+
+    let holdCalled = null;
+    const freshInfo = {};
+    const bstate = { pageMeta: {}, lastSearchMeta: {}, staleRounds: 0, sessionRebuilds: 0, VISIBLE_OVERRIDE: false, manualVerify: false };
+    const cfg = { tasks: [task], deepSweep: true, deepMaxPages: 50, deepPagesPerRound: 3, notify: { enabled: false, channels: {} } };
+    const scanner = createScanner({
+      DATA: dir,
+      DESCCF: path.join(dir, 'desc-cache.json'),
+      HITSF: path.join(dir, 'hits.json'),
+      SEENF: path.join(dir, 'seen.json'),
+      WORDF: path.join(dir, 'word-hits.json'),
+      CATALOG: { quickFilters: [], sorts: [], priceSorts: [] },
+      TASK_STATUS: {},
+      cfg,
+      freshInfo,
+      bstate,
+      throttle: { level: 0, until: 0, reason: '', count: 0 },
+      seen: {},
+      descCache: {},
+      notifyLayer,
+      priceMemory,
+      rt: {
+        get baselineDone() { return true; }, set baselineDone(_v) {},
+        get hits() { return []; }, set hits(_v) {},
+        get lastUpdate() { return ''; }, set lastUpdate(_v) {},
+        get netErrRounds() { return 0; }, set netErrRounds(_v) {},
+        get signFailRounds() { return 0; }, set signFailRounds(_v) {},
+        get tokenFail() { return 0; }, set tokenFail(_v) {},
+        get tokenWarn() { return false; }, set tokenWarn(_v) {},
+        get writeRound() { return 0; }, set writeRound(_v) {},
+        get holdOn() { return false; },
+        get stop() { return false; }
+      },
+      log: () => {},
+      readJSON: st.readJSON,
+      writeJSON: st.writeJSON,
+      capHits: st.capHits,
+      parsePublishAt: st.parsePublishAt,
+      publishMsOf: st.publishMsOf,
+      sleep: async () => {},
+      nap: async () => {},
+      isNetErr: () => false,
+      netErrBrief: (m) => String(m || ''),
+      holdSet: (on, why) => { holdCalled = { on, why }; },
+      withPageLock: (_l, fn) => fn(),
+      ensurePage: async () => null,
+      callSearch: async () => { throw new Error('接口返回: RGV587_ERROR::SM::哎哟喂,被挤爆啦,请稍后重试!'); },
+      getDesc: async () => null,
+      saveCookies: async () => 0,
+      checkLogin: async () => {},
+      closeBrowserQuiet: async () => {},
+      bringPageToFront: async () => {},
+      screenshotPage: async () => false,
+      pageLooksChallenged: async () => true,
+      pageLooksLoggedOut: async () => true,
+      detectShortfall: () => null,
+      detectShortfallForBaseline: () => null,
+      localFilter: () => true,
+      blockWordsOf: () => [],
+      computeSellerSuspects: () => [],
+      sellerIntroLooksShop: () => false,
+      sellerNameLooksShop: () => false,
+      resetDropStats: () => {},
+      dropStatsLine: () => '',
+      dropPassLine: () => '',
+      noteWordHit: () => {},
+      pruneWordHits: () => {},
+      getWordHits: () => ({}),
+      setSellerBlockSilent: () => {},
+      getSellerBlockSilentCount: () => 0
+    });
+    try {
+      await scanner.scanOnce();
+      const prog = st.readJSON(path.join(dir, 'deep-progress.json'), {});
+      assert.equal(prog.基线任务.nextPage, 33, '第 1 页撞 RGV587 时绝不能把第 33 页进度重置回 1');
+      assert.equal(freshInfo.loginBad, true, '页面弹登录框时应标为登录失效');
+      assert.equal(bstate.manualVerify, false, '掉登录时不应进入滑块验证循环');
+      assert.equal(bstate.VISIBLE_OVERRIDE, false, '掉登录时不应切出可见浏览器窗口');
+      assert.ok(holdCalled && holdCalled.on === true, '掉登录时应自动暂停扫描');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

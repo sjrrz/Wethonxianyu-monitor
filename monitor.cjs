@@ -521,6 +521,7 @@ const {
   ensurePage,
   checkLogin,
   pageLooksChallenged,
+  pageLooksLoggedOut,
   buildRequest,
   filterTreeLoad,
   filterTreeSave,
@@ -636,6 +637,7 @@ const scannerMod = createScanner({
   sleep, nap, isNetErr, netErrBrief, holdSet,
   withPageLock, ensurePage, callSearch, getDesc, saveCookies, checkLogin,
   closeBrowserQuiet, bringPageToFront, screenshotPage, pageLooksChallenged,
+  pageLooksLoggedOut,
   detectShortfall, detectShortfallForBaseline,
   localFilter, blockWordsOf, computeSellerSuspects,
   sellerIntroLooksShop, sellerNameLooksShop,
@@ -868,6 +870,40 @@ function seedThrottleFromLog(){
        ② 验证通过后【延迟 60s 再发请求】：刚过验证立刻扫等于立刻又触发风控
        ③ 全程不退出进程 —— 旧版这里会 continue 到轮末，若 meanwhile 抛错就整个没了 */
     if(bstate.manualVerify){
+      /* 【修 Bug 2026-12-21】用户手动关掉弹出的验证窗口（page.isClosed()）绝对不等于「验证通过」。
+         以前 pageLooksChallenged() 在窗口关闭时返回 false → 误判验证通过、把限流冷却清零、60 秒后
+         再次强弹可见窗口撞墙死循环。现在：检测到窗口已关 → 立刻切回无窗口后台模式，老实走完冷却。 */
+      if(!bstate.page||bstate.page.isClosed()){
+        bstate.manualVerify=false;
+        bstate.manualVerifySawChallenge=false;
+        if(bstate.VISIBLE_OVERRIDE){
+          bstate.VISIBLE_OVERRIDE=false;
+          bstate.visibleCoolRounds=0;
+        }
+        await closeBrowserQuiet();
+        const leftCool=Math.max(300000,(throttle.until||0)-Date.now());
+        throttle.until=Date.now()+Math.min(1200000,leftCool);
+        log("验证窗口已被关闭 → 切回无窗口后台模式，静默冷却 "+Math.round((throttle.until-Date.now())/1000)+"s 后再试（不再反复弹窗）。");
+        if(stop) break;
+        continue;
+      }
+      /* 如果弹出窗口里其实是「登录框」（会话过期），直接自动暂停提醒扫码，不再死等滑块 */
+      if(await pageLooksLoggedOut()){
+        bstate.manualVerify=false;
+        bstate.manualVerifySawChallenge=false;
+        freshInfo.loginLevel="bad";
+        freshInfo.loginBad=true;
+        freshInfo.loginWhy="闲鱼会话已过期（页面弹出登录框，需要重新扫码）";
+        if(bstate.VISIBLE_OVERRIDE){
+          bstate.VISIBLE_OVERRIDE=false;
+          bstate.visibleCoolRounds=0;
+        }
+        await closeBrowserQuiet();
+        log("⚠ 检测到验证窗口里弹出的是登录框（会话已过期）→ 已收回窗口并自动暂停，请在面板点【登录 / 换号】重新扫码。");
+        holdSet(true,"登录态过期，请重新扫码");
+        if(stop) break;
+        continue;
+      }
       const challengedNow=await pageLooksChallenged();
       if(challengedNow) bstate.manualVerifySawChallenge=true;
       /* 至少让用户有 120s 的操作窗口，再判断验证是否通过 */

@@ -31,6 +31,7 @@ function createScanner(deps) {
     sleep, nap, isNetErr, netErrBrief, holdSet,
     withPageLock, ensurePage, callSearch, getDesc, saveCookies, checkLogin,
     closeBrowserQuiet, bringPageToFront, screenshotPage, pageLooksChallenged,
+    pageLooksLoggedOut = async () => false,
     detectShortfall, detectShortfallForBaseline,
     localFilter, blockWordsOf, computeSellerSuspects,
     sellerIntroLooksShop, sellerNameLooksShop,
@@ -129,6 +130,7 @@ function createScanner(deps) {
   /* 条件变更 / 首次运行也要能自动续翻，而不只是手动触发时才走全量。
      deepSweep 默认开：签名变了就进入"待补基线"集合，主循环每轮自动补几页。 */
   function markTasksNeedDeep(){
+    if(cfg.deepSweep===false) return;
     for(const t of (cfg.tasks||[])){
       if(t.enabled===false) continue;
       if(deepState[t.name]!==sigOfTask(t)) seedPendingAdd(t.name);
@@ -1640,7 +1642,7 @@ function createScanner(deps) {
            本轮翻到的第 4-25 页全是【历史在售】，一条都不算"新命中"。
            旧版没有这个闸门，续翻时把历史页的老货当成新命中一次报了 42 条，等于误报。
            基线期间只做两件事：登记进 seen（防以后重复报）、收进显示列表（不推送）。 */
-        const baselineInProgress=needDeep||seedPendingHas(task.name);
+        const baselineInProgress=needDeep||(cfg.deepSweep!==false&&seedPendingHas(task.name));
         const fresh=[];
         let descUsed=0, deferred=0, staleSkipped=0;
         const needDesc=blockWordsOf(task).length>0;
@@ -1755,7 +1757,7 @@ function createScanner(deps) {
         /* seedAll 的来源有两个：本轮显式传入（opts.seedAll），或"待补基线集合"里还有这个任务（跨轮续翻）。
            后者是关键：分轮基线要 8-9 轮才能走完，这期间每轮都必须把当前在售收进列表，
            否则第 2-9 轮看到的货不会进面板，面板就永远比官网少。 */
-        const wantSeed=!!(opts.seedAll||seedPendingHas(task.name));
+        const wantSeed=!!(opts.seedAll||(cfg.deepSweep!==false&&seedPendingHas(task.name)));
         if(wantSeed){
           /* 只把「够新」的收进显示列表；历史在售照样已登记进 seen。 */
           const g=seedAgeKeep(task,items);
@@ -1854,11 +1856,36 @@ function createScanner(deps) {
         const punished=/RGV587|被挤爆|挤爆啦|FAIL_SYS_USER_VALIDATE|punish|滑块|验证码|FAIL_SYS_TRAFFIC_LIMIT/i.test(msg);
         if(punished){
           /* 被限流时：【一定要保住基线进度】，并留在这个任务的待补集合里。
-             旧版是直接 continue，进度和 seedAll 标记一起丢，恢复后又从第 1 页重来 —— 越重来越容易被盯。 */
-          if(needDeep||seedPendingHas(task.name)){
-            try{ deepSavePage(task,taskSig,deepFailedAt||startPg,dp||Number(cfg.deepMaxPages)||25); }catch(_){}
+             【修 Bug 2026-12-21】第 1 页撞限流时 deepFailedAt=1，旧代码 `deepFailedAt||startPg`
+             会把好不容易翻到第 33 页的进度覆盖回 1（下轮退回第 2-3 页重新狂翻）。
+             只有第 2 页及以上失败才用 deepFailedAt，否则保持原来的 startPg。 */
+          const resumePg=(deepFailedAt>=2)?deepFailedAt:Math.max(2,startPg);
+          if(cfg.deepSweep!==false&&(needDeep||seedPendingHas(task.name))){
+            try{ deepSavePage(task,taskSig,resumePg,dp||Number(cfg.deepMaxPages)||25); }catch(_){}
             seedPendingAdd(task.name);
-            log("      → 基线进度已保留，恢复后从第 "+(deepFailedAt||startPg)+" 页接着翻，不会从头再来。");
+            log("      → 基线进度已保留，恢复后从第 "+resumePg+" 页接着翻，不会从头再来。");
+          }
+          /* 【修 Bug 2026-12-21】闲鱼 24 小时会话过期时，搜索接口也会返 RGV587 并弹出登录白框。
+             先检查页面是不是「要求登录」而不是「滑块」：如果是掉登录，直接标红并暂停扫描，
+             绝不当成滑块反复弹可见 Chrome 窗口打扰用户。 */
+          if(await pageLooksLoggedOut()){
+            freshInfo.loginLevel="bad";
+            freshInfo.loginBad=true;
+            freshInfo.loginWhy="闲鱼会话已过期（页面弹出登录框，需要重新扫码）";
+            bstate.manualVerify=false;
+            bstate.manualVerifySawChallenge=false;
+            if(bstate.VISIBLE_OVERRIDE){
+              bstate.VISIBLE_OVERRIDE=false;
+              bstate.visibleCoolRounds=0;
+              await closeBrowserQuiet();
+            }
+            log("⚠ 检测到闲鱼页面弹出登录框（24 小时会话已过期，并非滑块限流）→ 已自动暂停扫描，请在面板点【登录 / 换号】重新扫码即可恢复。");
+            holdSet(true,"登录态过期，请重新扫码");
+            const nmL=task.name||task.keyword||"(未命名)";
+            const prevL=TASK_STATUS[nmL]||{name:nmL,cond:condLabel(task),scope:regionLabel(task),narrowScope:!!(task.city||task.area),raw:null,newestAgoMinutes:null,degraded:false};
+            prevL.error="登录会话已过期，请在面板重新扫码"; prevL.failedRounds=0; prevL.throttled=false; prevL.scannedAt=new Date().toISOString();
+            TASK_STATUS[nmL]=prevL;
+            break;
           }
           throttle.level=Math.min(3,(throttle.level||0)+1);
           /* 退避梯度：5 分钟 → 10 分钟 → 20 分钟。
@@ -1924,9 +1951,9 @@ function createScanner(deps) {
           const prev=TASK_STATUS[nm]||{name:nm,cond:condLabel(task),scope:regionLabel(task),narrowScope:!!(task.city||task.area),raw:null,newestAgoMinutes:null,degraded:false};
           prev.error="平台限流："+throttle.reason; prev.failedRounds=0; prev.throttled=true; prev.scannedAt=new Date().toISOString();
           /* 基线进度留在面板上：让用户知道恢复后会从第几页接着翻，而不是从头再来 */
-          if(needDeep||seedPendingHas(task.name)){
+          if(cfg.deepSweep!==false&&(needDeep||seedPendingHas(task.name))){
             const dd=Number(cfg.deepMaxPages)||25;
-            prev.deepText="基线重建中：已走 "+Math.max(0,(deepFailedAt||startPg)-1)+"/"+dd+" 页（限流中断，恢复后从第 "+(deepFailedAt||startPg)+" 页续翻）";
+            prev.deepText="基线重建中：已走 "+Math.max(0,resumePg-1)+"/"+dd+" 页（限流中断，恢复后从第 "+resumePg+" 页续翻）";
           }
           TASK_STATUS[nm]=prev;
           rt.tokenFail=0;   /* 限流不是 token 问题，不计入 token 失败 */
