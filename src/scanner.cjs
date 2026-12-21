@@ -790,6 +790,7 @@ function createScanner(deps) {
     /* 本次推送最多现读几次详情页（缓存命中不计数）。默认 8 —— 一次推 15 条时
        连开 15 个详情页会明显变慢且更容易触发风控，8 条够覆盖绝大多数批次。 */
     let descBudget=Math.max(0, Number(cfg.maxDescPerPush!=null?cfg.maxDescPerPush:8));
+    let descFetched=0;
     const workList=pending.concat(list);
     for(const it0 of workList){
       const it=it0;
@@ -833,7 +834,9 @@ function createScanner(deps) {
          读失败不影响推送，只是这条少一行"简介"。 */
       try{
         if(!Object.prototype.hasOwnProperty.call(descCache, it.itemId) && descBudget>0){
+          if(descFetched>0) await nap(jitterMs(1800, 3500));
           descBudget--;
+          descFetched++;
           await getDesc(it.itemId);
         }
         const d=descCache[it.itemId];

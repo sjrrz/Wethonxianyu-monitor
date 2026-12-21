@@ -615,7 +615,8 @@ function createBrowser(deps) {
     const cfg = getCfg();
     pageNo = pageNo || 1;
     const p = await ensurePage();
-    const searchUrl = 'https://www.goofish.com/search?q=' + encodeURIComponent(task.keyword || '') + '&__pg=' + pageNo;
+    /* 使用闲鱼官网原生搜索 URL（不再拼接假参数 &__pg=，避免在 Referer 与 baxia 上报中暴露异常参数） */
+    const searchUrl = 'https://www.goofish.com/search?q=' + encodeURIComponent(task.keyword || '');
     const wanted = JSON.stringify(buildRequest(task, CATALOG));
 
     const raw = await new Promise(function (resolve, reject) {
@@ -662,7 +663,10 @@ function createBrowser(deps) {
 
       p.route('**/*idlemtopsearch*', onRoute).then(function () {
         p.on('response', onResp);
-        p.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(function (e) {
+        const nav = (p.url && p.url() === searchUrl)
+          ? p.reload({ waitUntil: 'domcontentloaded', timeout: 20000 })
+          : p.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 20000 });
+        nav.catch(function (e) {
           finish(reject, new Error('打开搜索页失败: ' + e.message));
         });
       }).catch(function (e) { finish(reject, new Error('注册拦截失败: ' + e.message)); });
@@ -674,6 +678,12 @@ function createBrowser(deps) {
     let j; try { j = JSON.parse(raw); } catch (e) { throw new Error('响应非JSON: ' + String(raw).slice(0, 80)); }
     const ret = (j.ret || []).join('|');
     if (!/SUCCESS/.test(ret)) throw new Error('接口返回: ' + ret.slice(0, 120));
+    /* 轻度自然浏览动作：避免长时间挂机全程零页面滚动轨迹 */
+    try {
+      p.evaluate(function () {
+        try { window.scrollBy(0, 120 + Math.floor(Math.random() * 240)); } catch (e) {}
+      }).catch(function () {});
+    } catch (e) {}
     const off = (cfg.publishTimeOffsetHours || 0) * 3600000;
     const items = [];
     for (const it of ((j.data && j.data.resultList) || [])) {
@@ -774,30 +784,11 @@ function createBrowser(deps) {
     return items;
   }
 
+  /* 直接打开商品详情页并监听原生 idle.pc.detail 响应，不再多余拦截改写 postData 与重算 sign */
   async function fetchDesc(itemId) {
     let p;
     try { p = await ensurePage(); } catch (e) { return null; }
-    let done = false, captured = null;
-    const onRoute = async (route) => {
-      const r = route.request();
-      try {
-        const u = new URL(r.url());
-        const pd = r.postData() || '';
-        const m = /data=([^&]*)/.exec(pd);
-        if (m && !done) {
-          done = true;
-          const obj = JSON.parse(decodeURIComponent(m[1]));
-          obj.itemId = String(itemId);
-          const nd = JSON.stringify(obj);
-          const t = u.searchParams.get('t');
-          const cs = await state.ctx.cookies();
-          const token = goofishTokenOf(cs);
-          if (token && t) u.searchParams.set('sign', md5(token + '&' + t + '&' + APPKEY + '&' + nd));
-          return route.continue({ url: u.toString(), postData: replacePostDataJson(pd, nd) });
-        }
-      } catch (e) {}
-      return route.continue();
-    };
+    let captured = null;
     const onResp = async (r) => {
       if (captured) return;
       if (r.url().indexOf('idle.pc.detail') < 0) return;
@@ -810,12 +801,10 @@ function createBrowser(deps) {
       } catch (e) {}
     };
     try {
-      await p.route('**/*idle.pc.detail*', onRoute);
       p.on('response', onResp);
-      try { await p.goto('https://www.goofish.com/item?id=' + itemId, { waitUntil: 'commit', timeout: 20000 }); } catch (e) {}
+      try { await p.goto('https://www.goofish.com/item?id=' + itemId, { waitUntil: 'domcontentloaded', timeout: 20000 }); } catch (e) {}
       for (let i = 0; i < 30 && !captured; i++) await sleep(150);
     } finally {
-      try { await p.unroute('**/*idle.pc.detail*', onRoute); } catch (e) {}
       try { p.off('response', onResp); } catch (e) {}
     }
     return captured;
