@@ -20,6 +20,36 @@ function sigOfTaskStatic(t) {
   return JSON.stringify(_sig);
 }
 
+/* 夜间自动降频判定（纯函数，静态导出供单测与主循环共用）。
+   支持跨午夜区间（例如 23:00–07:00）和普通区间（例如 00:00–07:00）；start===end 视为不生效。 */
+function isNightHour(hour, startHour, endHour) {
+  const h = Number(hour);
+  const s = ((Math.floor(Number(startHour)) % 24) + 24) % 24;
+  const e = ((Math.floor(Number(endHour)) % 24) + 24) % 24;
+  if (!isFinite(h) || s === e) return false;
+  if (s < e) return h >= s && h < e;
+  return h >= s || h < e;
+}
+
+function effectiveInterval(cfg, nowDate) {
+  const c = cfg || {};
+  const daySec = Math.max(15, Number(c.intervalSeconds) || 90);
+  const on = c.nightSlowEnabled !== false;
+  const startHour = (c.nightStartHour != null && isFinite(Number(c.nightStartHour))) ? (((Math.floor(Number(c.nightStartHour)) % 24) + 24) % 24) : 0;
+  const endHour = (c.nightEndHour != null && isFinite(Number(c.nightEndHour))) ? (((Math.floor(Number(c.nightEndHour)) % 24) + 24) % 24) : 7;
+  const nightSec = Math.max(daySec, Math.min(7200, Number(c.nightIntervalSeconds) || 1080));
+  const d = (nowDate instanceof Date) ? nowDate : new Date();
+  const inNight = on && isNightHour(d.getHours(), startHour, endHour);
+  return {
+    inNight: inNight,
+    intervalSeconds: inNight ? nightSec : daySec,
+    startHour: startHour,
+    endHour: endHour,
+    daySeconds: daySec,
+    nightSeconds: nightSec
+  };
+}
+
 function createScanner(deps) {
   const {
     DATA, DESCCF, HITSF, SEENF, WORDF,
@@ -2393,5 +2423,7 @@ function createScanner(deps) {
 
 module.exports = {
   createScanner,
-  sigOfTask: sigOfTaskStatic
+  sigOfTask: sigOfTaskStatic,
+  isNightHour,
+  effectiveInterval
 };

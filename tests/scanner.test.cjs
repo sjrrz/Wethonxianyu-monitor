@@ -7,7 +7,7 @@ const path = require('node:path');
 
 const notifyLayer = require('../notify.cjs');
 const priceMemory = require('../price-memory.cjs');
-const { createScanner, sigOfTask } = require('../src/scanner.cjs');
+const { createScanner, sigOfTask, isNightHour, effectiveInterval } = require('../src/scanner.cjs');
 const { createStorage } = require('../src/storage.cjs');
 
 function makeTempScanner(extra) {
@@ -104,6 +104,32 @@ describe('src/scanner.cjs · 任务签名与基线时效闸门', () => {
     const t3 = { ...t1, cpvFilters: { '10': ['20'] } };
     assert.equal(sigOfTask(t1), sigOfTask(t2));
     assert.notEqual(sigOfTask(t1), sigOfTask(t3));
+  });
+
+  it('isNightHour 与 effectiveInterval 正确处理普通夜间与跨午夜区间', () => {
+    // 00:00-07:00
+    assert.equal(isNightHour(0, 0, 7), true);
+    assert.equal(isNightHour(3, 0, 7), true);
+    assert.equal(isNightHour(7, 0, 7), false);
+    assert.equal(isNightHour(23, 0, 7), false);
+    // 23:00-07:00（跨午夜）
+    assert.equal(isNightHour(23, 23, 7), true);
+    assert.equal(isNightHour(2, 23, 7), true);
+    assert.equal(isNightHour(8, 23, 7), false);
+    // start===end 视为关闭
+    assert.equal(isNightHour(2, 2, 2), false);
+
+    const cfg = { intervalSeconds: 300, nightSlowEnabled: true, nightStartHour: 0, nightEndHour: 7, nightIntervalSeconds: 1080 };
+    const at2am = effectiveInterval(cfg, new Date(2026, 11, 22, 2, 30, 0));
+    const at2pm = effectiveInterval(cfg, new Date(2026, 11, 22, 14, 30, 0));
+    assert.equal(at2am.inNight, true);
+    assert.equal(at2am.intervalSeconds, 1080);
+    assert.equal(at2pm.inNight, false);
+    assert.equal(at2pm.intervalSeconds, 300);
+
+    const off = effectiveInterval({ ...cfg, nightSlowEnabled: false }, new Date(2026, 11, 22, 2, 30, 0));
+    assert.equal(off.inNight, false);
+    assert.equal(off.intervalSeconds, 300);
   });
 
   it('seedAgeKeep 保留时效内与无时间戳商品，筛掉超期老货', () => {

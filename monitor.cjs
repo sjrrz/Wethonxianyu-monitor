@@ -344,6 +344,11 @@ cfg.startMode=(String(cfg.startMode||"")==="auto")?"auto":"hold";
    并推一条告警到手机；status:"notice" 只提示不停用；读不到 / 格式错 / status:"ok" 都当正常。 */
 if(cfg.remoteStatusUrl==null) cfg.remoteStatusUrl="";
 if(cfg.autoBlockHardShops==null) cfg.autoBlockHardShops=true;
+/* 【夜间自动降频】默认 00:00–07:00 放慢到 18 分钟（1080 秒）一轮，避免深夜无人上新却连续刷新触发 baxia 滑块 */
+if(cfg.nightSlowEnabled==null) cfg.nightSlowEnabled=true;
+if(cfg.nightStartHour==null) cfg.nightStartHour=0;
+if(cfg.nightEndHour==null) cfg.nightEndHour=7;
+if(cfg.nightIntervalSeconds==null) cfg.nightIntervalSeconds=1080;
 const seen=readJSON(SEENF,{});
 let hits=readJSON(HITSF,[]);
 /* 面板上的"标记看过/恢复未读"是高频小改动：合并 300ms 内的多次点击只落盘一次，
@@ -615,7 +620,7 @@ function sellerPreviewOf(sid,name){
  * 核心扫货调度、分轮基线、停机空窗补抓、商贩名单与告警公告
  * 已纯搬家拆至 src/scanner.cjs（逻辑 100% 一致，独立可测）
  * ========================================================================== */
-const { createScanner } = require("./src/scanner.cjs");
+const { createScanner, effectiveInterval } = require("./src/scanner.cjs");
 const scannerMod = createScanner({
   DATA, DESCCF, HITSF, SEENF, WORDF,
   CATALOG, TASK_STATUS,
@@ -1034,7 +1039,8 @@ function seedThrottleFromLog(){
         log("   ✔ 已连续稳跑恢复，自动收回可见窗口切回无窗口模式。");
       }
     }
-    const base=(cfg.intervalSeconds||90)*1000;
+    const eff=effectiveInterval(cfg, new Date());
+    const base=eff.intervalSeconds*1000;
     const jit=Math.round(((cfg.jitterSeconds||30)*1000)*(Math.random()*2-1));
     let wait=Math.max(15000,base+jit);
     /* 被限流时退避：这一轮剩下的时间不扫，等风控冷却 */
@@ -1044,7 +1050,8 @@ function seedThrottleFromLog(){
       log("限流冷却中：本轮改为等待 "+(wait/1000).toFixed(0)+"s（第 "+throttle.level+" 级退避）");
     }
     nextScanAt=new Date(Date.now()+wait).toISOString();
-    log("等待 "+(wait/1000).toFixed(0)+"s 后下一轮");
+    if(eff.inNight) log("🌙 夜间降频中（"+String(eff.startHour).padStart(2,"0")+":00–"+String(eff.endHour).padStart(2,"0")+":00）：等待 "+(wait/1000).toFixed(0)+"s 后下一轮");
+    else log("等待 "+(wait/1000).toFixed(0)+"s 后下一轮");
     const __wait=await napBreakable(wait);
     if(__wait==="stop") break;
     if(__wait==="hold") continue;   /* 等待期间点了暂停 → 回顶部进待命，立刻生效 */

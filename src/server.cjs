@@ -595,6 +595,7 @@ function createServer(deps) {
               "catchupMinGapHours","catchupMaxPages","catchupSilent","catchupPageGapMs","catchupMaxGapHours",
               /* 重启第一轮闸门（条数上限/积压时效）：只影响推送阶段，不进 sigOfTask，改它不会清库 */
               "bootPushMaxAgeHours","bootPushMaxCount","resumeMinGapSec",
+              "nightSlowEnabled","nightStartHour","nightEndHour","nightIntervalSeconds",
              /* 【2026-11-04 补】这 7 个原来只能手动改 config.json，面板完全没有入口。
                 其中 deep* 四个是「限流节奏」——用户 11/3 被挤爆就是因为 deepPagesPerRound=10
                 而面板改不了、也没提示。现在全部可改：
@@ -644,6 +645,10 @@ function createServer(deps) {
           startMode:(String(cfg.startMode||"" )==="auto")?"auto":"hold",
           /* 连点保护间隔（秒）：面板/调试要能读到当前值 */
           resumeMinGapSec:Number(cfg.resumeMinGapSec!=null?cfg.resumeMinGapSec:180),
+          nightSlowEnabled:cfg.nightSlowEnabled!==false,
+          nightStartHour:Number(cfg.nightStartHour!=null?cfg.nightStartHour:0),
+          nightEndHour:Number(cfg.nightEndHour!=null?cfg.nightEndHour:7),
+          nightIntervalSeconds:Math.max(60,Math.min(7200,Number(cfg.nightIntervalSeconds!=null?cfg.nightIntervalSeconds:1080))),
           publishTimeOffsetHours:cfg.publishTimeOffsetHours,
           /* 基线补货时效闸门（小时）：面板要能读到当前值，否则改了看不出有没有生效 */
           seedMaxAgeHours:Number(cfg.seedMaxAgeHours==null?24:cfg.seedMaxAgeHours),

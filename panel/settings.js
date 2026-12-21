@@ -286,6 +286,15 @@
       + '<input type="number" id="__scan_resumegap" min="0" max="3600" step="10" value="' + esc(String(state.conf.resumeMinGapSec != null ? state.conf.resumeMinGapSec : 180)) + '">'
       + '</div>'
       + '</div>'
+      + '<div style="margin-top:10px;padding:10px 12px;background:#f7f7fa;border:1px solid var(--line);border-radius:10px">'
+      + '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:#1d1d1f;cursor:pointer;font-weight:600">'
+      + '<input type="checkbox" id="__scan_nighton"' + (state.conf.nightSlowEnabled === false ? '' : ' checked') + ' style="width:15px;height:15px;accent-color:#007aff;cursor:pointer">'
+      + '🌙 夜间自动降频（深夜几乎无人上新，自动放慢间隔防过夜弹滑块）<b style="color:#34c759">推荐开</b></label>'
+      + '<div class="row" style="margin-top:8px">'
+      + '<div><span class="lb">夜间开始（0-23 点）</span><input type="number" id="__scan_nightstart" min="0" max="23" step="1" value="' + esc(String(state.conf.nightStartHour != null ? state.conf.nightStartHour : 0)) + '"></div>'
+      + '<div><span class="lb">夜间结束（0-23 点）</span><input type="number" id="__scan_nightend" min="0" max="23" step="1" value="' + esc(String(state.conf.nightEndHour != null ? state.conf.nightEndHour : 7)) + '"></div>'
+      + '<div><span class="lb">夜间间隔（秒，默认 1080=18分）</span><input type="number" id="__scan_nightint" min="60" max="7200" step="60" value="' + esc(String(state.conf.nightIntervalSeconds != null ? state.conf.nightIntervalSeconds : 1080)) + '"></div>'
+      + '</div></div>'
       + '<div class="tip" style="margin-top:8px;font-size:11px;line-height:1.7;color:#8e8e93">'
       + '· <b>待命</b>：双击程序后浏览器和登录态都就绪，但<b>一个搜索请求都不发</b>；'
       + '点面板右上角「▶ 开始监控」或托盘同款菜单项才开始。待命不过期。<br>'
@@ -761,6 +770,14 @@
       if (smEl) { payload.startMode = (String(smEl.value) === "auto") ? "auto" : "hold"; }
       var rgEl = document.getElementById("__scan_resumegap");
       if (rgEl) { var rgv = rgEl.value.trim(); payload.resumeMinGapSec = rgv === "" ? 180 : Math.max(0, Math.min(3600, Math.round(Number(rgv) || 0))); }
+      var noEl = document.getElementById('__scan_nighton');
+      if (noEl) payload.nightSlowEnabled = !!noEl.checked;
+      var nsEl = document.getElementById('__scan_nightstart');
+      if (nsEl) { var nsv = nsEl.value.trim(); payload.nightStartHour = nsv === '' ? 0 : Math.max(0, Math.min(23, Math.round(Number(nsv) || 0))); }
+      var neEl = document.getElementById('__scan_nightend');
+      if (neEl) { var nev = neEl.value.trim(); payload.nightEndHour = nev === '' ? 7 : Math.max(0, Math.min(23, Math.round(Number(nev) || 0))); }
+      var niEl = document.getElementById('__scan_nightint');
+      if (niEl) { var niv = niEl.value.trim(); payload.nightIntervalSeconds = niv === '' ? 1080 : Math.max(60, Math.min(7200, Math.round(Number(niv) || 1080))); }
       /* 【基线节奏 2026-11-04】四个原来只能手改 config.json 的键。
          注意 deepSweep / autoOpen / showExistingOnFirstRun 默认都是 true，
          用 "!== false" 判断，不能写 if(el) payload.x = el.checked（那样未渲染时会变成 false）。 */
