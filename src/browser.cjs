@@ -224,7 +224,8 @@ function createBrowser(deps) {
     lastSearchMeta: {},
     filterTreeCache: {},
     staleRounds: 0,
-    sessionRebuilds: 0
+    sessionRebuilds: 0,
+    lastSilentRefreshAt: 0
   };
 
   let loginIdleTimer = null;
@@ -850,6 +851,37 @@ function createBrowser(deps) {
     } catch (e) {}
   }
 
+  /* Session 过期时尝试回闲鱼首页走一次静默续签（利用尚在有效期的 sgcookie/tfstk），
+     30 分钟内最多尝试 1 次，绝不循环发请求；若首页本身已要求扫码则返回 loggedOut=true。 */
+  async function trySilentSessionRefresh() {
+    const COOLDOWN_MS = 30 * 60 * 1000;
+    if (state.loggedOut || state.manualVerify) return { attempted: false, ok: false };
+    if (Date.now() - Number(state.lastSilentRefreshAt || 0) < COOLDOWN_MS) {
+      return { attempted: false, ok: false, cooled: true };
+    }
+    state.lastSilentRefreshAt = Date.now();
+    try {
+      const p = await ensurePage();
+      if (!p || p.isClosed()) return { attempted: true, ok: false };
+      const before = await state.ctx.cookies().catch(() => []);
+      const pick = (arr, name) => ((arr || []).find((c) => c && c.name === name && String(c.domain || '').indexOf('goofish') >= 0) || {}).value || '';
+      const oldC2 = pick(before, 'cookie2');
+      const oldTk = pick(before, '_m_h5_tk');
+      await p.goto('https://www.goofish.com/', { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
+      await sleep(4000);
+      if (await pageLooksLoggedOut()) {
+        return { attempted: true, ok: false, loggedOut: true };
+      }
+      const after = await state.ctx.cookies().catch(() => []);
+      const changed = (pick(after, 'cookie2') !== oldC2) || (pick(after, '_m_h5_tk') !== oldTk);
+      await saveCookies();
+      await checkLogin();
+      return { attempted: true, ok: true, changed: changed };
+    } catch (e) {
+      return { attempted: true, ok: false, error: String((e && e.message) || e).slice(0, 80) };
+    }
+  }
+
   return {
     state,
     COOKIEF,
@@ -873,6 +905,7 @@ function createBrowser(deps) {
     checkLogin,
     pageLooksChallenged,
     pageLooksLoggedOut,
+    trySilentSessionRefresh,
     buildRequest: (task) => buildRequest(task, CATALOG),
     filterTreeLoad,
     filterTreeSave,

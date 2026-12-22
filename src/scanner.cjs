@@ -62,6 +62,7 @@ function createScanner(deps) {
     withPageLock, ensurePage, callSearch, getDesc, saveCookies, checkLogin,
     closeBrowserQuiet, bringPageToFront, screenshotPage, pageLooksChallenged,
     pageLooksLoggedOut = async () => false,
+    trySilentSessionRefresh = async () => ({ attempted: false, ok: false }),
     detectShortfall, detectShortfallForBaseline,
     localFilter, blockWordsOf, computeSellerSuspects,
     sellerIntroLooksShop, sellerNameLooksShop,
@@ -1992,6 +1993,34 @@ function createScanner(deps) {
           rt.tokenFail=0;   /* 限流不是 token 问题，不计入 token 失败 */
           await nap(1500);
           continue;
+        }
+        /* 【Session 过期自动静默续签】首次报 FAIL_SYS_SESSION_EXPIRED 时，先回首页试一次静默续签
+           （30 分钟冷却，绝不死循环）；若首页已明确要求扫码则立刻暂停提醒，否则下一轮自动验证是否续上。 */
+        const sessExpired=/FAIL_SYS_SESSION_EXPIRED|SESSION_EXPIRED|Session过期/i.test(msg);
+        if(sessExpired){
+          let rr=null;
+          try{ rr=await trySilentSessionRefresh(); }catch(_){}
+          if(rr&&rr.attempted&&rr.ok){
+            log("🔄 检测到 Session 过期，已自动回首页尝试静默续签（"+(rr.changed?"已刷新会话凭证":"已刷新首页态")+"），下一轮自动验证是否恢复。");
+            const nmS=task.name||task.keyword||"(未命名)";
+            const pvS=TASK_STATUS[nmS]||{name:nmS,cond:condLabel(task),scope:regionLabel(task),narrowScope:!!(task.city||task.area),raw:null,newestAgoMinutes:null,degraded:false};
+            pvS.error="Session 过期，已自动尝试续签（下一轮验证）"; pvS.failedRounds=rt.tokenFail; pvS.scannedAt=new Date().toISOString();
+            TASK_STATUS[nmS]=pvS;
+            await nap(1500);
+            continue;
+          }
+          if(rr&&rr.loggedOut){
+            freshInfo.loginLevel="bad";
+            freshInfo.loginBad=true;
+            freshInfo.loginWhy="闲鱼会话已过期，自动续签未通过，请重新扫码";
+            log("⚠ Session 过期且自动续签未通过（首页已要求登录）→ 已自动暂停扫描，请在面板点【登录 / 换号】重新扫码。");
+            holdSet(true,"登录态过期，请重新扫码");
+            const nmS2=task.name||task.keyword||"(未命名)";
+            const pvS2=TASK_STATUS[nmS2]||{name:nmS2,cond:condLabel(task),scope:regionLabel(task),narrowScope:!!(task.city||task.area),raw:null,newestAgoMinutes:null,degraded:false};
+            pvS2.error="登录会话已过期，请在面板重新扫码"; pvS2.failedRounds=0; pvS2.scannedAt=new Date().toISOString();
+            TASK_STATUS[nmS2]=pvS2;
+            break;
+          }
         }
         /* 只有"接口层"失败（FAIL_* 或 401 或签名错）才计入 token 过期计数；网络抖动等不算 */
         const apiFail=/FAIL_|FAIL_SYS|令牌|token|sign|401|403|登录|not login|Unauthorized/i.test(msg);

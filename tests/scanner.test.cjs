@@ -571,4 +571,96 @@ describe('src/scanner.cjs · 推送配置掩码、合并与商贩名单管理', 
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('FAIL_SYS_SESSION_EXPIRED 时先尝试静默续签；若首页明确要求扫码则立刻暂停提醒', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xy-sess-refresh-'));
+    const st = createStorage({ dataDir: dir, silentConsole: true });
+    let refreshResult = { attempted: true, ok: true, changed: true };
+    let refreshCalls = 0;
+    let tokenFail = 0;
+    let holdCalled = null;
+    const freshInfo = {};
+    const scanner = createScanner({
+      DATA: dir,
+      DESCCF: path.join(dir, 'desc-cache.json'),
+      HITSF: path.join(dir, 'hits.json'),
+      SEENF: path.join(dir, 'seen.json'),
+      WORDF: path.join(dir, 'word-hits.json'),
+      CATALOG: { quickFilters: [], sorts: [], priceSorts: [] },
+      TASK_STATUS: {},
+      cfg: { tasks: [{ name: '测试任务', keyword: '苹果', enabled: true }], deepSweep: false, notify: { enabled: false, channels: {} } },
+      freshInfo,
+      bstate: { pageMeta: {}, lastSearchMeta: {}, staleRounds: 0, sessionRebuilds: 0 },
+      throttle: { level: 0, until: 0, reason: '', count: 0 },
+      seen: {},
+      descCache: {},
+      notifyLayer,
+      priceMemory,
+      rt: {
+        get baselineDone() { return true; }, set baselineDone(_v) {},
+        get hits() { return []; }, set hits(_v) {},
+        get lastUpdate() { return ''; }, set lastUpdate(_v) {},
+        get netErrRounds() { return 0; }, set netErrRounds(_v) {},
+        get signFailRounds() { return 0; }, set signFailRounds(_v) {},
+        get tokenFail() { return tokenFail; }, set tokenFail(v) { tokenFail = v; },
+        get tokenWarn() { return false; }, set tokenWarn(_v) {},
+        get writeRound() { return 0; }, set writeRound(_v) {},
+        get holdOn() { return false; },
+        get stop() { return false; }
+      },
+      log: () => {},
+      readJSON: st.readJSON,
+      writeJSON: st.writeJSON,
+      capHits: st.capHits,
+      parsePublishAt: st.parsePublishAt,
+      publishMsOf: st.publishMsOf,
+      sleep: async () => {},
+      nap: async () => {},
+      isNetErr: () => false,
+      netErrBrief: (m) => String(m || ''),
+      holdSet: (on, why) => { holdCalled = { on, why }; },
+      withPageLock: (_l, fn) => fn(),
+      ensurePage: async () => null,
+      callSearch: async () => { throw new Error('接口返回: FAIL_SYS_SESSION_EXPIRED::Session过期'); },
+      getDesc: async () => null,
+      saveCookies: async () => 0,
+      checkLogin: async () => {},
+      closeBrowserQuiet: async () => {},
+      bringPageToFront: async () => {},
+      screenshotPage: async () => false,
+      pageLooksChallenged: async () => false,
+      pageLooksLoggedOut: async () => false,
+      trySilentSessionRefresh: async () => { refreshCalls++; return refreshResult; },
+      detectShortfall: () => null,
+      detectShortfallForBaseline: () => null,
+      localFilter: () => true,
+      blockWordsOf: () => [],
+      computeSellerSuspects: () => [],
+      sellerIntroLooksShop: () => false,
+      sellerNameLooksShop: () => false,
+      resetDropStats: () => {},
+      dropStatsLine: () => '',
+      dropPassLine: () => '',
+      noteWordHit: () => {},
+      pruneWordHits: () => {},
+      getWordHits: () => ({}),
+      setSellerBlockSilent: () => {},
+      getSellerBlockSilentCount: () => 0
+    });
+    try {
+      // 1) 首次静默续签成功：不立刻累加 tokenFail，留给下一轮验证
+      await scanner.scanOnce();
+      assert.equal(refreshCalls, 1);
+      assert.equal(tokenFail, 0);
+      assert.equal(holdCalled, null);
+
+      // 2) 若首页明确要求扫码：立刻标 loginBad 并自动暂停
+      refreshResult = { attempted: true, ok: false, loggedOut: true };
+      await scanner.scanOnce();
+      assert.equal(freshInfo.loginBad, true);
+      assert.ok(holdCalled && holdCalled.on === true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
