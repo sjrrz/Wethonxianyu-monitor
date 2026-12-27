@@ -1378,7 +1378,10 @@ function createScanner(deps) {
               log("   ⓘ 没有扫描水位线，按最近 "+fhH+" 小时保守补抓一轮（建立基线水位）");
             }
           }
-          if(wmBefore&&poolNewest>wmBefore.newestMs){
+          const rawMinGap=Number(cfg.catchupMinGapHours==null?2:cfg.catchupMinGapHours);
+          if(!(rawMinGap>0)){
+            if(wmBefore&&wmBefore.catchupNextPage>0) gapSkip=true;
+          }else if(wmBefore&&poolNewest>wmBefore.newestMs){
             /* 续翻时空窗终点必须钉死在「第一次发现空窗时的池子最新」。
                以前每轮都拿本轮 poolNewest 去算，而补抓期间水位线被故意拖在后面，
                于是 gap 从 129 小时一路涨到 180 小时，日志每轮都重新喊「检测到停机空窗」，
@@ -1386,7 +1389,7 @@ function createScanner(deps) {
             const gapTarget=(wmBefore.toMs>0&&wmBefore.catchupNextPage>0)
               ?Math.max(wmBefore.toMs,wmBefore.newestMs):poolNewest;
             const gapH=(gapTarget-wmBefore.newestMs)/3600000;
-            const minGap=Math.max(0.5,Number(cfg.catchupMinGapHours==null?2:cfg.catchupMinGapHours));
+            const minGap=Math.max(0.5,rawMinGap);
             const needCap=Math.max(2,Math.min(30,Number(cfg.catchupMaxPages==null?4:cfg.catchupMaxPages)));
             if(gapH>=minGap){
               gapActive=true; gapToMs=gapTarget;
@@ -2012,6 +2015,7 @@ function createScanner(deps) {
           if(rr&&rr.loggedOut){
             freshInfo.loginLevel="bad";
             freshInfo.loginBad=true;
+            freshInfo.loginImmediateAlert=true;
             freshInfo.loginWhy="闲鱼会话已过期，自动续签未通过，请重新扫码";
             log("⚠ Session 过期且自动续签未通过（首页已要求登录）→ 已自动暂停扫描，请在面板点【登录 / 换号】重新扫码。");
             holdSet(true,"登录态过期，请重新扫码");
@@ -2317,7 +2321,7 @@ function createScanner(deps) {
     const out=[];
     const list=Array.isArray(freshInfo.perTask)?freshInfo.perTask:[];
     if(freshInfo.loginBad){
-      out.push({ key:"login", title:"登录已失效",
+      out.push({ key:"login", title:"登录已失效", immediate:!!freshInfo.loginImmediateAlert,
         body:"闲鱼登录态掉了（"+String(freshInfo.loginWhy||"缺少 sgcookie 或 tfstk")+"）。\n"
           +"平台会按游客返回约 6 小时前的旧数据，所以商品列表会停在某个时间点不动。\n"
           +"处理：面板点【登录 / 换号】重新扫码，或运行【0-首次扫码登录.cmd】。\n"
@@ -2394,7 +2398,8 @@ function createScanner(deps) {
       if(!rec.since) rec.since=now;
       st[a.key]=rec;
       dirty=true;
-      if(rec.rounds<ALERT_NEED_ROUNDS) continue;                 /* 单轮抖动不报 */
+      const needRounds=a.immediate?1:ALERT_NEED_ROUNDS;
+      if(rec.rounds<needRounds) continue;                        /* 单轮抖动不报（已确认掉登录停扫除外） */
       if(now-Number(rec.lastAt||0)<ALERT_COOLDOWN_MS) continue;  /* 冷却中 */
       if(await sendAlert(a.title, a.body+("\n\n[连续 "+rec.rounds+" 轮]"))){
         rec.lastAt=now;

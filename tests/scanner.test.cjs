@@ -654,11 +654,99 @@ describe('src/scanner.cjs · 推送配置掩码、合并与商贩名单管理', 
       assert.equal(tokenFail, 0);
       assert.equal(holdCalled, null);
 
-      // 2) 若首页明确要求扫码：立刻标 loginBad 并自动暂停
+      // 2) 若首页明确要求扫码：立刻标 loginBad + loginImmediateAlert 并自动暂停
       refreshResult = { attempted: true, ok: false, loggedOut: true };
       await scanner.scanOnce();
       assert.equal(freshInfo.loginBad, true);
+      assert.equal(freshInfo.loginImmediateAlert, true);
       assert.ok(holdCalled && holdCalled.on === true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('catchupMinGapHours=0 真正关闭停机空窗补抓，不往回翻第 2 页', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xy-nocatchup-'));
+    const st = createStorage({ dataDir: dir, silentConsole: true });
+    const now = Date.now();
+    const task = { name: '测试任务', keyword: '苹果', enabled: true };
+    const sig = sigOfTask(task);
+    st.writeJSON(path.join(dir, 'scan-watermark.json'), {
+      测试任务: { sig, newestMs: now - 3 * 3600000, catchupNextPage: 5, toMs: now - 1000, at: new Date(now - 3 * 3600000).toISOString() }
+    });
+    const fetchedPages = [];
+    const scanner = createScanner({
+      DATA: dir,
+      DESCCF: path.join(dir, 'desc-cache.json'),
+      HITSF: path.join(dir, 'hits.json'),
+      SEENF: path.join(dir, 'seen.json'),
+      WORDF: path.join(dir, 'word-hits.json'),
+      CATALOG: { quickFilters: [], sorts: [], priceSorts: [] },
+      TASK_STATUS: {},
+      cfg: { tasks: [task], deepSweep: false, incrementalPages: 1, catchupMinGapHours: 0, notify: { enabled: false, channels: {} } },
+      freshInfo: {},
+      bstate: { pageMeta: {}, lastSearchMeta: {}, staleRounds: 0, sessionRebuilds: 0 },
+      throttle: { level: 0, until: 0, reason: '', count: 0 },
+      seen: {},
+      descCache: {},
+      notifyLayer,
+      priceMemory,
+      rt: {
+        get baselineDone() { return true; }, set baselineDone(_v) {},
+        get hits() { return []; }, set hits(_v) {},
+        get lastUpdate() { return ''; }, set lastUpdate(_v) {},
+        get netErrRounds() { return 0; }, set netErrRounds(_v) {},
+        get signFailRounds() { return 0; }, set signFailRounds(_v) {},
+        get tokenFail() { return 0; }, set tokenFail(_v) {},
+        get tokenWarn() { return false; }, set tokenWarn(_v) {},
+        get writeRound() { return 0; }, set writeRound(_v) {},
+        get holdOn() { return false; },
+        get stop() { return false; }
+      },
+      log: () => {},
+      readJSON: st.readJSON,
+      writeJSON: st.writeJSON,
+      capHits: st.capHits,
+      parsePublishAt: st.parsePublishAt,
+      publishMsOf: st.publishMsOf,
+      sleep: async () => {},
+      nap: async () => {},
+      isNetErr: () => false,
+      netErrBrief: (m) => String(m || ''),
+      holdSet: () => {},
+      withPageLock: (_l, fn) => fn(),
+      ensurePage: async () => null,
+      callSearch: async (_t, pg) => {
+        fetchedPages.push(pg);
+        return [{ itemId: 'p' + pg, task: '测试任务', keyword: '苹果', title: '自用苹果14', price: 1000, priceText: '¥1000', area: '桂林', seller: '个人', sellerId: 'u1', publishTime: now - 60000, publishTimeAdjusted: now - 60000, publishAt: st.fmtPublishAt(now - 60000) }];
+      },
+      getDesc: async () => null,
+      saveCookies: async () => 0,
+      checkLogin: async () => {},
+      closeBrowserQuiet: async () => {},
+      bringPageToFront: async () => {},
+      screenshotPage: async () => false,
+      pageLooksChallenged: async () => false,
+      pageLooksLoggedOut: async () => false,
+      detectShortfall: () => null,
+      detectShortfallForBaseline: () => null,
+      localFilter: () => true,
+      blockWordsOf: () => [],
+      computeSellerSuspects: () => [],
+      sellerIntroLooksShop: () => false,
+      sellerNameLooksShop: () => false,
+      resetDropStats: () => {},
+      dropStatsLine: () => '',
+      dropPassLine: () => '',
+      noteWordHit: () => {},
+      pruneWordHits: () => {},
+      getWordHits: () => ({}),
+      setSellerBlockSilent: () => {},
+      getSellerBlockSilentCount: () => 0
+    });
+    try {
+      await scanner.scanOnce();
+      assert.deepEqual(fetchedPages, [1], 'catchupMinGapHours=0 时只应抓第 1 页，绝不往回补抓');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
