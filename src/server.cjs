@@ -90,6 +90,7 @@ function createServer(deps) {
     getWordHits, holdSet, localFilter, dropStatsLine, resetDropStats,
     snapshotWordHits, restoreWordHits, setSellerBlockSilent,
     loginSessClose, loginSessFinish, loginSessQr,
+    clearStaleLoginErrors = () => 0,
     mergeNotifyConfig, notifyConfigForPanel, notify, notifyRetryLoad,
     rebaselineNow, scheduleHitsWrite, shutdown, sigOfTask,
     sellerBlockAdd, sellerBlockClearHidden, sellerBlockDel, sellerBlockSave,
@@ -861,7 +862,12 @@ function createServer(deps) {
             out.age=Math.round((Date.now()-(bstate.loginSess.at||Date.now()))/1000);
             try{
               const r=await loginSessFinish();
-              if(r&&r.logged){ out.logged=true; out.sessLogged=true; out.unb=r.unb; out.injected=r.injected||0; }
+              if(r&&r.logged){
+                out.logged=true; out.sessLogged=true; out.unb=r.unb; out.injected=r.injected||0;
+                /* 扫码成功立刻清掉旧的“登录会话已过期”红字报错，并放行连点保护（点开始监控立刻开扫，不等 180 秒） */
+                try{ clearStaleLoginErrors(); }catch(_){}
+                try{ rt.lastRoundAt=0; rt.resumeNotBefore=0; }catch(_){}
+              }
             }catch(e){ out.err=String(e.message).slice(0,120); }
           }else if(bstate.loginSess&&bstate.loginSess.err){
             out.err=bstate.loginSess.err;

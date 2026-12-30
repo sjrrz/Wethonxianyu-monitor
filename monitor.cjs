@@ -457,7 +457,11 @@ function holdSet(on,by){
   else { holdResumedAt=Date.now(); holdSince=0; }
   holdSave();
   if(was!==holdOn){
-    if(holdOn) log("⏸ 已进入待命：不会发出任何搜索请求。点面板「▶ 开始监控」或托盘「开始监控」继续（登录态已就绪，点一下立刻开始）。");
+    if(holdOn){
+      const needRelogin=/登录|过期|扫码/.test(String(by||""));
+      if(needRelogin) log("⏸ 已进入待命（"+String(by)+"）：不会发出任何搜索请求。请先在面板点【登录 / 换号】重新扫码，再点「▶ 开始监控」。");
+      else log("⏸ 已进入待命：不会发出任何搜索请求。点面板「▶ 开始监控」或托盘「开始监控」继续（登录态已就绪，点一下立刻开始）。");
+    }
     else log("▶ 已解除待命（"+(by||"手动")+"），开始扫描。");
   }
   return holdOn;
@@ -680,6 +684,7 @@ const {
   writeExitMark,
   scanOnce,
   publishFreshInfo,
+  clearStaleLoginErrors,
   checkRemoteStatus,
   collectAlerts,
   sendAlert,
@@ -721,7 +726,7 @@ const serverMod = createServer({
     get holdSince(){ return holdSince; },
     get holdResumedAt(){ return holdResumedAt; },
     get roundNo(){ return roundNo; },
-    get lastRoundAt(){ return lastRoundAt; },
+    get lastRoundAt(){ return lastRoundAt; }, set lastRoundAt(v){ lastRoundAt=v; },
     get lastRoundDoneAt(){ return lastRoundDoneAt; },
     get lastRoundErr(){ return lastRoundErr; },
     get lastRoundFresh(){ return lastRoundFresh; },
@@ -738,7 +743,7 @@ const serverMod = createServer({
   callSearch, checkLogin, clearBrowserCookies, ensurePage, filterTreeLoad,
   getWordHits, holdSet, localFilter, dropStatsLine, resetDropStats,
   snapshotWordHits, restoreWordHits, setSellerBlockSilent,
-  loginSessClose, loginSessFinish, loginSessQr,
+  loginSessClose, loginSessFinish, loginSessQr, clearStaleLoginErrors,
   mergeNotifyConfig, notifyConfigForPanel, notify, notifyRetryLoad,
   rebaselineNow, scheduleHitsWrite, shutdown, sigOfTask,
   sellerBlockAdd, sellerBlockClearHidden, sellerBlockDel, sellerBlockSave,

@@ -660,6 +660,12 @@ describe('src/scanner.cjs · 推送配置掩码、合并与商贩名单管理', 
       assert.equal(freshInfo.loginBad, true);
       assert.equal(freshInfo.loginImmediateAlert, true);
       assert.ok(holdCalled && holdCalled.on === true);
+
+      // 3) 扫码成功后调用 clearStaleLoginErrors 立刻清掉旧的登录过期报错红字
+      const cleared = scanner.clearStaleLoginErrors();
+      assert.equal(cleared, 1);
+      assert.equal(freshInfo.note, '');
+      assert.equal(freshInfo.tokenAlert, false);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

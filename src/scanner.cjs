@@ -2421,6 +2421,25 @@ function createScanner(deps) {
   }
   
 
+  /* 面板扫码登录成功后立刻清掉上一次掉登录/Session过期留下的红字报错，避免刚扫完码面板仍挂着“登录会话已过期” */
+  function clearStaleLoginErrors(){
+    let cleared=0;
+    for(const k in TASK_STATUS){
+      const st=TASK_STATUS[k];
+      if(st&&st.error&&/登录|Session|过期|token|扫码/i.test(String(st.error))){
+        st.error="";
+        st.failedRounds=0;
+        cleared++;
+      }
+    }
+    rt.tokenFail=0;
+    rt.tokenWarn=false;
+    freshInfo.tokenAlert=false;
+    if(freshInfo.note&&/登录|Session|过期|token|扫码|扫描失败/i.test(String(freshInfo.note))) freshInfo.note="";
+    if(cleared) publishFreshInfo();
+    return cleared;
+  }
+
   return {
     __seedPending,
     deepState,
@@ -2451,6 +2470,7 @@ function createScanner(deps) {
     writeExitMark,
     scanOnce,
     publishFreshInfo,
+    clearStaleLoginErrors,
     checkRemoteStatus,
     collectAlerts,
     sendAlert,
