@@ -7,7 +7,7 @@ const path = require('node:path');
 
 const notifyLayer = require('../notify.cjs');
 const priceMemory = require('../price-memory.cjs');
-const { createScanner, sigOfTask, isNightHour, effectiveInterval } = require('../src/scanner.cjs');
+const { createScanner, sigOfTask, isNightHour, effectiveInterval, decideWindowCatchup, nextWinCoveredFrom } = require('../src/scanner.cjs');
 const { createStorage } = require('../src/storage.cjs');
 
 function makeTempScanner(extra) {
@@ -753,6 +753,161 @@ describe('src/scanner.cjs · 推送配置掩码、合并与商贩名单管理', 
     try {
       await scanner.scanOnce();
       assert.deepEqual(fetchedPages, [1], 'catchupMinGapHours=0 时只应抓第 1 页，绝不往回补抓');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('decideWindowCatchup / nextWinCoveredFrom 边界判定（平时0额外请求、断档单轮封顶、热词冷却）', () => {
+    const now = 1800000000000;
+    const H = 3600000;
+    // 1. 关闭（0=全部）
+    assert.equal(decideWindowCatchup({ nowMs: now, viewWindowHours: 0, p1OldestMs: now - 2 * H }).active, false);
+    // 2. 第 1 页本身已经覆盖 6 小时 → 不补翻
+    const p1Cov = decideWindowCatchup({ nowMs: now, viewWindowHours: 6, p1OldestMs: now - 7 * H });
+    assert.equal(p1Cov.active, false);
+    assert.equal(p1Cov.reason, 'p1_covered');
+    // 3. 持续挂机 / 刚重启：第 1 页接上上轮 newestMs 且连续覆盖已到 6 小时前 → 0 额外请求
+    const already = decideWindowCatchup({
+      nowMs: now,
+      viewWindowHours: 6,
+      p1OldestMs: now - 2 * H,
+      wmBefore: { newestMs: now - 0.1 * H, winCoveredFromMs: now - 8 * H }
+    });
+    assert.equal(already.active, false);
+    assert.equal(already.reason, 'already_covered');
+    // 4. 停机 10 小时再开机：无重叠 → 触发单轮补齐，且硬封顶不超过 5 页
+    const gap = decideWindowCatchup({
+      nowMs: now,
+      viewWindowHours: 6,
+      maxPages: 99,
+      p1OldestMs: now - 2 * H,
+      wmBefore: { newestMs: now - 10 * H, winCoveredFromMs: now - 20 * H }
+    });
+    assert.equal(gap.active, true);
+    assert.equal(gap.reason, 'gap_fill');
+    assert.equal(gap.maxPages, 5);
+    // 5. 热词兜底：10 分钟前刚补过 6 小时但 4 页没盖满 → 30 分钟冷却内绝不再翻 4 页
+    const cool = decideWindowCatchup({
+      nowMs: now,
+      viewWindowHours: 6,
+      p1OldestMs: now - 0.5 * H,
+      wmBefore: { newestMs: now - 0.1 * H, winCoveredFromMs: now - 1 * H, winCatchupAt: now - 10 * 60000, winCatchupHours: 6 }
+    });
+    assert.equal(cool.active, false);
+    assert.equal(cool.reason, 'cooldown');
+    // 6. 用户把时间窗从 6 小时切大到 12 小时 → 突破冷却补一轮
+    const expand = decideWindowCatchup({
+      nowMs: now,
+      viewWindowHours: 12,
+      p1OldestMs: now - 0.5 * H,
+      wmBefore: { newestMs: now - 0.1 * H, winCoveredFromMs: now - 1 * H, winCatchupAt: now - 10 * 60000, winCatchupHours: 6 }
+    });
+    assert.equal(expand.active, true);
+    assert.equal(expand.reason, 'extend_window');
+    // 7. nextWinCoveredFrom 连续延伸 vs 断档重置
+    assert.equal(nextWinCoveredFrom({ newestMs: now - 1 * H, winCoveredFromMs: now - 8 * H }, now - 2 * H), now - 8 * H);
+    assert.equal(nextWinCoveredFrom({ newestMs: now - 10 * H, winCoveredFromMs: now - 20 * H }, now - 2 * H), now - 2 * H);
+  });
+
+  it('scanOnce 按时间窗自动补齐：第 3 页盖满 6 小时提前停翻，下一轮恢复只抓第 1 页', async () => {
+    const now = Date.now();
+    const H = 3600000;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xy-wincatchup-test-'));
+    const st = createStorage({ dataDir: dir, silentConsole: true });
+    let fetchedPages = [];
+    let hits = [];
+    const seen = {};
+    const cfg = {
+      tasks: [{ name: '测试任务', keyword: '苹果', enabled: true, rowsPerPage: 30 }],
+      maxPages: 1,
+      incrementalPages: 1,
+      deepSweep: false,
+      catchupMinGapHours: 0,
+      viewWindowHours: 6,
+      windowCatchupMaxPages: 4,
+      freshMaxAgeHours: 24,
+      notify: { enabled: false }
+    };
+    const scanner = createScanner({
+      DATA: dir,
+      DESCCF: path.join(dir, 'desc-cache.json'),
+      HITSF: path.join(dir, 'hits.json'),
+      SEENF: path.join(dir, 'seen.json'),
+      WORDF: path.join(dir, 'word-hits.json'),
+      CATALOG: { quickFilters: [], sorts: [], priceSorts: [] },
+      TASK_STATUS: {},
+      cfg,
+      freshInfo: { loginUnb: '12345', loginBad: false },
+      bstate: { pageMeta: { rows: 1, requested: 30, declared: 1 }, lastSearchMeta: { rows: 1, requested: 30, declared: 1 }, staleRounds: 0, sessionRebuilds: 0 },
+      throttle: { level: 0, until: 0, reason: '', count: 0 },
+      seen,
+      descCache: {},
+      notifyLayer,
+      priceMemory,
+      rt: {
+        get baselineDone() { return true; }, set baselineDone(_v) {},
+        get hits() { return hits; }, set hits(v) { hits = v; },
+        get lastUpdate() { return ''; }, set lastUpdate(_v) {},
+        get netErrRounds() { return 0; }, set netErrRounds(_v) {},
+        get signFailRounds() { return 0; }, set signFailRounds(_v) {},
+        get tokenFail() { return 0; }, set tokenFail(_v) {},
+        get tokenWarn() { return false; }, set tokenWarn(_v) {},
+        get writeRound() { return 0; }, set writeRound(_v) {},
+        get holdOn() { return false; },
+        get stop() { return false; }
+      },
+      log: () => {},
+      readJSON: st.readJSON,
+      writeJSON: st.writeJSON,
+      capHits: st.capHits,
+      parsePublishAt: st.parsePublishAt,
+      publishMsOf: st.publishMsOf,
+      sleep: async () => {},
+      nap: async () => {},
+      isNetErr: () => false,
+      netErrBrief: (m) => String(m || ''),
+      holdSet: () => {},
+      withPageLock: (_l, fn) => fn(),
+      ensurePage: async () => null,
+      callSearch: async (_t, pg) => {
+        fetchedPages.push(pg);
+        const ageH = pg === 1 ? 2 : (pg === 2 ? 4 : 7);
+        const pt = now - ageH * H;
+        return [{ itemId: 'w_p' + pg, task: '测试任务', keyword: '苹果', title: '自用苹果14', price: 1500, priceText: '¥1500', area: '桂林', seller: '个人', sellerId: 'u' + pg, publishTime: pt, publishTimeAdjusted: pt, publishAt: st.fmtPublishAt(pt) }];
+      },
+      getDesc: async () => null,
+      saveCookies: async () => 0,
+      checkLogin: async () => {},
+      closeBrowserQuiet: async () => {},
+      bringPageToFront: async () => {},
+      screenshotPage: async () => false,
+      pageLooksChallenged: async () => false,
+      pageLooksLoggedOut: async () => false,
+      detectShortfall: () => null,
+      detectShortfallForBaseline: () => null,
+      localFilter: () => true,
+      blockWordsOf: () => [],
+      computeSellerSuspects: () => [],
+      sellerIntroLooksShop: () => false,
+      sellerNameLooksShop: () => false,
+      resetDropStats: () => {},
+      dropStatsLine: () => '',
+      dropPassLine: () => '',
+      noteWordHit: () => {},
+      pruneWordHits: () => {},
+      getWordHits: () => ({}),
+      setSellerBlockSilent: () => {},
+      getSellerBlockSilentCount: () => 0
+    });
+    try {
+      // 第 1 轮：无历史水位线 → 自动补翻到第 3 页（7小时前）覆盖满 6 小时后提前停手（不抓第 4 页）
+      await scanner.scanOnce();
+      assert.deepEqual(fetchedPages, [1, 2, 3]);
+      // 第 2 轮：水位线已连续覆盖到 7 小时前 → 恢复只抓第 1 页
+      fetchedPages = [];
+      await scanner.scanOnce();
+      assert.deepEqual(fetchedPages, [1]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

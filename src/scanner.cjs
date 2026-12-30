@@ -50,6 +50,55 @@ function effectiveInterval(cfg, nowDate) {
   };
 }
 
+/* 【按时间窗自动补页（单轮封顶）】纯判定函数，静态导出便于单测。
+   目标：用户面板选了「6小时」等时间窗时，停机断档/开机首轮/切大时间窗可单轮往回多翻几页补齐，
+   平时持续挂机或频繁重启时 0 额外请求，且硬封顶单轮最多 maxPages（默认 4，最大 5）页 + 30 分钟冷却防刷。 */
+function decideWindowCatchup(opts) {
+  const o = opts || {};
+  const nowMs = Number(o.nowMs) || Date.now();
+  const winH = Math.max(0, Math.min(24, Number(o.viewWindowHours) || 0));
+  const maxPg = Math.max(1, Math.min(5, Number(o.maxPages == null ? 4 : o.maxPages)));
+  const curPg = Math.max(1, Number(o.currentPages) || 1);
+  const p1Oldest = Number(o.p1OldestMs) || 0;
+  const wm = o.wmBefore || null;
+  const cooldownMs = Math.max(0, Number(o.cooldownMs == null ? 30 * 60 * 1000 : o.cooldownMs));
+  const off = { active: false, viewWindowHours: winH, targetOldestMs: 0, maxPages: curPg, reason: "off" };
+  if (!(winH > 0) || maxPg <= curPg || !(p1Oldest > 0)) return off;
+  const targetOldestMs = nowMs - winH * 3600000;
+  if (p1Oldest <= targetOldestMs) {
+    return { active: false, viewWindowHours: winH, targetOldestMs, maxPages: curPg, reason: "p1_covered" };
+  }
+  const prevNewest = wm ? (Number(wm.newestMs) || 0) : 0;
+  const prevCoveredFrom = wm ? (Number(wm.winCoveredFromMs) || 0) : 0;
+  const overlapsPrev = prevNewest > 0 && p1Oldest <= prevNewest;
+  if (overlapsPrev && prevCoveredFrom > 0 && prevCoveredFrom <= targetOldestMs) {
+    return { active: false, viewWindowHours: winH, targetOldestMs, maxPages: curPg, reason: "already_covered" };
+  }
+  const lastAt = wm ? (Number(wm.winCatchupAt) || 0) : 0;
+  const lastWinH = wm ? (Number(wm.winCatchupHours) || 0) : 0;
+  const windowExpanded = winH > lastWinH;
+  const newDowntimeGap = !overlapsPrev && prevNewest > 0 && (nowMs - prevNewest) > 30 * 60 * 1000;
+  if (lastAt > 0 && (nowMs - lastAt) < cooldownMs && !windowExpanded && !newDowntimeGap) {
+    return { active: false, viewWindowHours: winH, targetOldestMs, maxPages: curPg, reason: "cooldown" };
+  }
+  return {
+    active: true,
+    viewWindowHours: winH,
+    targetOldestMs,
+    maxPages: maxPg,
+    reason: overlapsPrev ? "extend_window" : "gap_fill"
+  };
+}
+
+function nextWinCoveredFrom(wmBefore, coveredFromMs) {
+  const cf = Number(coveredFromMs) || 0;
+  const prevNewest = wmBefore ? (Number(wmBefore.newestMs) || 0) : 0;
+  const prevFrom = wmBefore ? (Number(wmBefore.winCoveredFromMs) || 0) : 0;
+  if (!(cf > 0)) return prevFrom;
+  if (prevNewest > 0 && cf <= prevNewest && prevFrom > 0) return Math.min(prevFrom, cf);
+  return cf;
+}
+
 function createScanner(deps) {
   const {
     DATA, DESCCF, HITSF, SEENF, WORDF,
@@ -1095,14 +1144,23 @@ function createScanner(deps) {
     if(!o||o.sig!==sig) return null;
     const v=Number(o.newestMs)||0;
     if(!(v>0)) return null;
-    return {newestMs:v,catchupNextPage:Math.max(0,Number(o.catchupNextPage)||0),toMs:Math.max(0,Number(o.toMs)||0),at:o.at||""};
+    return {
+      newestMs:v,
+      catchupNextPage:Math.max(0,Number(o.catchupNextPage)||0),
+      toMs:Math.max(0,Number(o.toMs)||0),
+      winCoveredFromMs:Math.max(0,Number(o.winCoveredFromMs)||0),
+      winCatchupAt:Math.max(0,Number(o.winCatchupAt)||0),
+      winCatchupHours:Math.max(0,Number(o.winCatchupHours)||0),
+      at:o.at||""
+    };
   }
-  function saveWatermark(task,sig,newestMs,coveredFromMs,nextPg,done,gapToMs){
+  function saveWatermark(task,sig,newestMs,coveredFromMs,nextPg,done,gapToMs,winMeta){
     const nw=Number(newestMs)||0;
     if(!(nw>0)) return;
     const o=readWatermark();
     const prev=o[task.name];
-    const prevMs=(prev&&prev.sig===sig)?(Number(prev.newestMs)||0):0;
+    const prevSame=!!(prev&&prev.sig===sig);
+    const prevMs=prevSame?(Number(prev.newestMs)||0):0;
     const cf=Number(coveredFromMs)||0;
     /* gt = 本轮认定的「空窗终点」（第一次发现空窗时池子的最新时间）。
        补抓没走完时把它一起落盘，下一轮算法就和这一轮完全一致，
@@ -1132,7 +1190,11 @@ function createScanner(deps) {
       /* 普通增量轮：水位线只会前进（多任务/时钟回拨都不回退） */
       ms=Math.max(prevMs,nw);
     }
-    o[task.name]={sig:sig,newestMs:ms,catchupNextPage:np,toMs:toMs,at:new Date().toISOString()};
+    const prevWmObj=prevSame?{newestMs:prevMs,winCoveredFromMs:Number(prev.winCoveredFromMs)||0}:null;
+    const wmCov=nextWinCoveredFrom(prevWmObj, (winMeta&&winMeta.coveredFromMs)||cf);
+    const wmAt=(winMeta&&winMeta.winCatchupActive)?(Number(winMeta.nowMs)||Date.now()):(prevSame?(Number(prev.winCatchupAt)||0):0);
+    const wmH=(winMeta&&winMeta.winCatchupActive)?(Number(winMeta.viewWindowHours)||0):(prevSame?(Number(prev.winCatchupHours)||0):0);
+    o[task.name]={sig:sig,newestMs:ms,catchupNextPage:np,toMs:toMs,winCoveredFromMs:wmCov,winCatchupAt:wmAt,winCatchupHours:wmH,at:new Date().toISOString()};
     writeWatermark(o);
   }
   
@@ -1445,17 +1507,51 @@ function createScanner(deps) {
             }
           }
         }
+        /* ①-C 【按时间窗自动补齐（单轮封顶）】
+           用户面板选了「6小时」等时间窗，且本轮未走全量基线/停机空窗补抓/限流恢复期时，
+           如果第 1 页还没盖满目标时间窗且历史连续水位线也没覆盖到，就在本轮往回多翻到覆盖满为止
+           （硬封顶 windowCatchupMaxPages=4 页，绝不跨轮连翻，翻满或覆盖到目标即停手）。 */
+        let winCatchup={active:false,viewWindowHours:0,targetOldestMs:0,maxPages:pages,reason:"off"};
+        if(firstPageDone&&!hitEmpty&&!deepFailedAt&&throttle.level===0&&!needDeep&&!catchupPages){
+          const p1Oldest=raw.reduce((m,it)=>{ const v=Number(it.publishTime||0); return (v>0&&(!m||v<m))?v:m; },0);
+          winCatchup=decideWindowCatchup({
+            nowMs:Date.now(),
+            viewWindowHours:cfg.viewWindowHours,
+            maxPages:cfg.windowCatchupMaxPages,
+            currentPages:pages,
+            p1OldestMs:p1Oldest,
+            wmBefore:wmBefore
+          });
+          if(winCatchup.active){
+            startPg=2;
+            pages=winCatchup.maxPages;
+            log("   ⏱ 按时间窗自动补齐：目标最近 "+winCatchup.viewWindowHours+" 小时，本轮最多翻到第 "+pages+" 页（覆盖满即提前停手）");
+          }
+        }
         /* ② 再续翻历史页（第 2 页起；走过了就跳过第 1 页） */
         if(!hitEmpty&&!deepFailedAt){
           const from=Math.max(2,startPg);
           for(let pg=from;pg<=pages;pg++){
             if(pg>1){
-              const baseGap=needDeep?Math.max(1200,Number(cfg.deepPageGapMs)||1500):(catchupPages?Math.max(1500,Number(cfg.catchupPageGapMs)||3500):2500);
-              await nap(baseGap+jitterMs(0, needDeep||catchupPages?1200:2000));
+              const baseGap=needDeep?Math.max(1200,Number(cfg.deepPageGapMs)||1500):((catchupPages||winCatchup.active)?Math.max(1500,Number(cfg.catchupPageGapMs)||3500):2500);
+              await nap(baseGap+jitterMs(0, needDeep||catchupPages||winCatchup.active?1500:2000));
             }
             try{
               const g=await fetchPage(pg);
               if(g.length===0){ hitEmpty=true; pages=pg-1; break; }   /* 空页说明到底了 */
+              if(winCatchup.active){
+                const pgOldest=g.reduce((m,it)=>{ const v=Number(it.publishTime||0); return (v>0&&(!m||v<m))?v:m; },0);
+                if(pgOldest>0&&pgOldest<=winCatchup.targetOldestMs){
+                  log("   ✔ 时间窗补齐已覆盖至最近 "+winCatchup.viewWindowHours+" 小时（第 "+pg+" 页），提前停翻");
+                  pages=pg; break;
+                }
+                if(wmBefore&&wmBefore.newestMs>0&&wmBefore.winCoveredFromMs>0
+                   &&wmBefore.winCoveredFromMs<=winCatchup.targetOldestMs
+                   &&pgOldest>0&&pgOldest<=wmBefore.newestMs){
+                  log("   ✔ 时间窗补齐已接上历史水位线（第 "+pg+" 页），提前停翻");
+                  pages=pg; break;
+                }
+              }
             }catch(e){
               log("   第"+pg+"页失败: "+e.message);
               walkedAll=false; deepFailedAt=pg; break;
@@ -1529,13 +1625,14 @@ function createScanner(deps) {
           const wmCapped=!!(catchupPages&&!hitEmpty&&!deepFailedAt&&pages>=catchupPages);
           /* 补抓走完 = 本轮开了补抓、没被页数上限截断、也没有页失败（空页到底也算走完）。 */
           const wmDone=!!(catchupPages&&!deepFailedAt&&!wmCapped);
+          const winMeta={coveredFromMs:coveredFrom,winCatchupActive:winCatchup.active,viewWindowHours:winCatchup.viewWindowHours,nowMs:Date.now()};
           if(gapSkip){
             /* 长时间停机：不往回翻，直接把水位线归位到池子最新，从「现在」开始按增量扫。
                不归位的话下一轮又会重新判定同一段空窗，永远在原地喊「停机 N 小时」。 */
-            try{ saveWatermark(task,taskSig,newest,0,0,true,0); }catch(e){ }
+            try{ saveWatermark(task,taskSig,newest,0,0,true,0,winMeta); }catch(e){ }
             log("      ✔ 水位线已直接推到池子最新，下一轮起按增量扫（不再回头翻历史）");
           }else{
-            try{ saveWatermark(task,taskSig,newest,coveredFrom,wmCapped?(pages+1):0,wmDone,gapToMs); }catch(e){ }
+            try{ saveWatermark(task,taskSig,newest,coveredFrom,wmCapped?(pages+1):0,wmDone,gapToMs,winMeta); }catch(e){ }
             if(wmCapped) log("      ↻ 本轮补抓被单轮上限截断（已翻到第 "+pages+" 页），下一轮从第 "+(pages+1)+" 页接着往回补");
             else if(wmDone) log("      ✔ 空窗补抓完成（本轮走到第 "+pages+" 页），水位线已推进到池子最新");
           }
@@ -1724,9 +1821,10 @@ function createScanner(deps) {
              注意位置：必须放在 wasSeen 分支之前，且只对 !wasSeen 生效 ——
              已见过的货有它自己的降价重推/gapOK 逻辑，不能被这里截胡。 */
           if(!wasSeen&&cfg.catchupSilent!==false
-             &&(gapActive||(wmBefore&&wmBefore.catchupNextPage>0))){
+             &&(gapActive||(wmBefore&&wmBefore.catchupNextPage>0)||winCatchup.active)){
             const ptb=Number((it.publishTimeAdjusted||it.publishTime)||0);
-            if(ptb>0&&ptb<BOOT_MS){
+            const oldForWin=winCatchup.active&&ptb>0&&(Date.now()-ptb)>Math.max(1,Number(cfg.bootPushMaxAgeHours==null?2:cfg.bootPushMaxAgeHours))*3600000;
+            if((ptb>0&&ptb<BOOT_MS)||oldForWin){
               seededAll.push(it); seen[it.itemId]=Date.now(); backlogSeeded++;
               continue;
             }
@@ -2482,5 +2580,7 @@ module.exports = {
   createScanner,
   sigOfTask: sigOfTaskStatic,
   isNightHour,
-  effectiveInterval
+  effectiveInterval,
+  decideWindowCatchup,
+  nextWinCoveredFrom
 };

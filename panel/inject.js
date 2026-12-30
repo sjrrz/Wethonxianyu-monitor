@@ -435,6 +435,14 @@
       if (!isFinite(h) || h < 0) return;
       state.timeWin = h;
       try { window.localStorage.setItem(TW_KEY, String(h)); } catch (e) { }
+      /* 同步给后端：选了 1/3/6/12/24 小时时，开机/断档单轮自动补齐该时间窗（硬封顶 4 页）；选全部(0)时不自动多翻 */
+      try {
+        fetch('/__scan/config', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ viewWindowHours: h })
+        }).catch(function () { });
+      } catch (e) { }
       var kids = twBox.getElementsByTagName('button');
       for (var i = 0; i < kids.length; i++) {
         var kh = parseInt(kids[i].getAttribute('data-h'), 10);
