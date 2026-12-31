@@ -216,6 +216,7 @@ function createBrowser(deps) {
     manualVerifyAt: 0,
     manualVerifySawChallenge: false,
     loggedOut: false,
+    sessionExpired: false,
     loginOkAt: 0,
     loginOkUnb: null,
     loginSess: null,
@@ -381,6 +382,7 @@ function createBrowser(deps) {
         }
       }
     } catch (e) {}
+    cs = filterCookiesForPersist(cs);
     try { atomicWriteFileSync(COOKIEF, JSON.stringify(cs, null, 1)); } catch (e) {}
     let injected = 0;
     if (state.ctx) {
@@ -397,7 +399,8 @@ function createBrowser(deps) {
       } catch (e) { log('扫码成功但注入当前浏览器失败: ' + String(e.message).slice(0, 90) + '（cookie 已存盘，重启后照样生效）'); }
     }
     loginSessClose();
-    state.loginOkAt = Date.now(); state.loginOkUnb = unb; state.loggedOut = false;
+    state.loginOkAt = Date.now(); state.loginOkUnb = unb; state.loggedOut = false; state.sessionExpired = false;
+    try { const fi = getFreshInfo(); if (fi) fi.loginImmediateAlert = false; } catch (e) {}
     /* 【2026-12-16 修复：浏览器已关闭(state.ctx===null)时扫码成功却仍显示"未登录"】
        限流切可见窗收回后 state.ctx 为 null，此时退出再扫码：cookie 已成功写盘，
        但旧逻辑 checkLogin() 直接调 state.ctx.cookies() 抛错被吞，导致 freshInfo.loginBad
@@ -535,7 +538,10 @@ function createBrowser(deps) {
       freshInfo.loginSessMarks = sess.length;
       const hasMain = !!(sg && tf && unb);
       let level = 'bad', why = '';
-      if (hasMain) {
+      if (state.sessionExpired) {
+        level = 'bad';
+        why = '闲鱼会话已过期，自动续签未通过，请重新扫码';
+      } else if (hasMain) {
         level = 'ok';
         if (!sess.length) { level = 'warn'; why = '会话级 cookie（cookie2/_tb_token_）暂时缺失，刚开浏览器时常见，通常下一轮自动补全'; }
       } else {
@@ -572,14 +578,21 @@ function createBrowser(deps) {
     } catch (e) { return false; }
   }
 
-  /* 区分「真滑块验证」和「会话过期弹登录框」：避免把 24 小时掉登录当成限流反复弹 Chrome 窗口 */
+  /* 区分「真滑块验证」和「会话过期弹登录框」：避免把 24 小时掉登录当成限流反复弹 Chrome 窗口。
+     只认真正可见的登录弹窗/iframe，避免首页预埋的隐藏 DOM 误判为已掉登录。 */
   async function pageLooksLoggedOut() {
     try {
       if (!state.page || state.page.isClosed()) return false;
       return await state.page.evaluate(() => {
         const t = ((document.body && document.body.innerText) || '');
         if (/短信登录|密码登录|手机扫码安全登录|闲鱼APP扫码/.test(t)) return true;
-        if (document.querySelector('[class*="login-modal"],[class*="loginDialog"],iframe[src*="passport.goofish.com"],iframe[src*="login.taobao.com"]')) return true;
+        const nodes = document.querySelectorAll('[class*="login-modal"],[class*="loginDialog"],iframe[src*="passport.goofish.com"],iframe[src*="login.taobao.com"]');
+        for (const el of nodes) {
+          const st = window.getComputedStyle ? window.getComputedStyle(el) : null;
+          if (st && (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0)) continue;
+          const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+          if (r && r.width > 10 && r.height > 10) return true;
+        }
         return false;
       });
     } catch (e) { return false; }
@@ -679,6 +692,7 @@ function createBrowser(deps) {
     let j; try { j = JSON.parse(raw); } catch (e) { throw new Error('响应非JSON: ' + String(raw).slice(0, 80)); }
     const ret = (j.ret || []).join('|');
     if (!/SUCCESS/.test(ret)) throw new Error('接口返回: ' + ret.slice(0, 120));
+    if (state.sessionExpired) state.sessionExpired = false;
     /* 轻度自然浏览动作：避免长时间挂机全程零页面滚动轨迹 */
     try {
       p.evaluate(function () {
@@ -870,8 +884,10 @@ function createBrowser(deps) {
       await p.goto('https://www.goofish.com/', { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
       await sleep(4000);
       if (await pageLooksLoggedOut()) {
+        state.sessionExpired = true;
         return { attempted: true, ok: false, loggedOut: true };
       }
+      state.sessionExpired = false;
       const after = await state.ctx.cookies().catch(() => []);
       const changed = (pick(after, 'cookie2') !== oldC2) || (pick(after, '_m_h5_tk') !== oldTk);
       await saveCookies();

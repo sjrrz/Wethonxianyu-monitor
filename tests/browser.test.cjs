@@ -264,4 +264,59 @@ describe('src/browser.cjs · 搜索请求构造与少返判定', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('sessionExpired 期间 checkLogin 不会把 loginBad 洗白为 ok，且扫码后会过滤 x5sectag 并恢复', async () => {
+    const fs = require('node:fs');
+    const os = require('node:os');
+    const path = require('node:path');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xy-browser-sessexp-'));
+    try {
+      const freshInfo = {};
+      const bm = createBrowser({
+        dataDir: tmpDir,
+        getFreshInfo: () => freshInfo,
+        sleep: async () => {},
+        log: () => {},
+        readJSON: (_f, d) => d,
+        writeJSON: () => {},
+        atomicWriteFileSync: (f, c) => fs.writeFileSync(f, c, 'utf8'),
+        fmtPublishAt: () => ''
+      });
+      bm.state.sessionExpired = true;
+      bm.state.ctx = {
+        cookies: async () => [
+          { name: 'unb', value: '123', domain: '.goofish.com', path: '/' },
+          { name: 'sgcookie', value: 'sg', domain: '.goofish.com', path: '/' },
+          { name: 'tfstk', value: 'tf', domain: '.goofish.com', path: '/' }
+        ],
+        addCookies: async () => {}
+      };
+      await bm.checkLogin();
+      assert.equal(freshInfo.loginBad, true, 'sessionExpired=true 时 checkLogin 不可把登录态洗白成 ok');
+      assert.equal(freshInfo.loginLevel, 'bad');
+
+      bm.state.loginSess = {
+        baseUnb: null,
+        finishing: false,
+        page: { isClosed: () => false, goto: async () => {} },
+        ctx: {
+          cookies: async () => [
+            { name: 'unb', value: '123', domain: '.goofish.com', path: '/' },
+            { name: 'sgcookie', value: 'sg', domain: '.goofish.com', path: '/' },
+            { name: 'tfstk', value: 'tf', domain: '.goofish.com', path: '/' },
+            { name: 'cookie2', value: 'ck2', domain: '.goofish.com', path: '/' },
+            { name: 'x5sectag', value: 'punish', domain: 'h5api.m.goofish.com', path: '/' }
+          ],
+          close: async () => {}
+        }
+      };
+      const r = await bm.loginSessFinish();
+      assert.equal(r.ok, true);
+      assert.equal(bm.state.sessionExpired, false);
+      const onDisk = JSON.parse(fs.readFileSync(path.join(tmpDir, 'cookies.json'), 'utf8'));
+      assert.equal(onDisk.some((c) => /x5sec(tag|data)/i.test(c.name)), false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
